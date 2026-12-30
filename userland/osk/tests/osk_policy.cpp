@@ -97,7 +97,7 @@ static void testRise() {
     // By the icon alone beside a real keyboard: neither the focus nor a finger does anything.
     erhai_osk_focused(&k, true);
     erhai_osk_pressed(&k, false);
-    erhai_osk_looked(&k, false, true, true);
+    erhai_osk_looked(&k, k.dismissals, false, true, true);
     assert(!k.up);
     k.up = true;
     erhai_osk_focused(&k, false);
@@ -122,17 +122,25 @@ static void testRise() {
     assert(k.up);
     // Hidden, then in the same text (#958): a scroll, a selection, a tap elsewhere in it, a tap in an empty field.
     k.up = false;
-    erhai_osk_looked(&k, false, false, false);
-    erhai_osk_looked(&k, true, true, false);
+    erhai_osk_looked(&k, k.dismissals, false, false, false);
+    erhai_osk_looked(&k, k.dismissals, true, true, false);
     assert(!k.up);
-    erhai_osk_looked(&k, false, true, false);
+    erhai_osk_looked(&k, k.dismissals, false, true, false);
     assert(k.up);
     k.up = false;
-    erhai_osk_looked(&k, false, false, true);
+    erhai_osk_looked(&k, k.dismissals, false, false, true);
+    assert(k.up);
+    // Both looks belong to the same tap in an empty field. Hide between them.
+    const unsigned beforeHide = k.dismissals;
+    erhai_osk_dismiss(&k);
+    erhai_osk_looked(&k, beforeHide, false, false, true);
+    assert(!k.up);
+    erhai_osk_pressed(&k, false);
+    erhai_osk_looked(&k, k.dismissals, false, false, true);
     assert(k.up);
     // A look that comes after the focus has gone.
     erhai_osk_focused(&k, false);
-    erhai_osk_looked(&k, false, true, true);
+    erhai_osk_looked(&k, k.dismissals, false, true, true);
     assert(!k.up);
     // Locked: up whatever the focus, until hidden; then a finger brings it back, a mouse does not.
     erhai_osk_set_mode(&k, ERHAI_OSK_ALWAYS);

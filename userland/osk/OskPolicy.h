@@ -125,7 +125,13 @@ typedef struct {
     bool up;
     bool text;     // the focus is where text can go
     bool pointer;  // the last press was a mouse's, not a finger's or the pen's
+    unsigned dismissals;  // a look queued before a manual dismissal cannot raise the keyboard
 } ErhaiOskRise;
+
+static inline void erhai_osk_dismiss(ErhaiOskRise *k) {
+    k->up = false;
+    ++k->dismissals;
+}
 
 static inline void erhai_osk_set_mode(ErhaiOskRise *k, enum ErhaiOskMode mode) {
     if (mode != k->mode) k->up = mode == ERHAI_OSK_ALWAYS || (mode == ERHAI_OSK_AUTO && k->text);
@@ -144,8 +150,9 @@ static inline void erhai_osk_focused(ErhaiOskRise *k, bool text) {
 
 // The focus is where it was before a finger came down: a tap in the text puts the caret somewhere or finds an empty field, a
 // scroll does neither, and a selection is made to be copied.
-static inline void erhai_osk_looked(ErhaiOskRise *k, bool selection, bool moved, bool blank) {
-    if (k->mode == ERHAI_OSK_AUTO && k->text && !selection && (moved || blank)) k->up = true;
+static inline void erhai_osk_looked(ErhaiOskRise *k, unsigned dismissals, bool selection, bool moved, bool blank) {
+    if (dismissals == k->dismissals && k->mode == ERHAI_OSK_AUTO && k->text && !selection && (moved || blank))
+        k->up = true;
 }
 
 // Whether the system's keyboard has to be switched. ENABLED is the setting, RUNNING its process: one can be there without the

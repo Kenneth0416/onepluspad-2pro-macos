@@ -370,7 +370,7 @@ static Keyboard *keyboard;
     const BOOL tapped = held < NSEvent.doubleClickInterval;
     if (kTouchKeys[key].usage == kTouchHide) {
         if (tapped) {
-            rise.up = false;
+            erhai_osk_dismiss(&rise);
         } else {
             split = !split;
             [NSUserDefaults.standardUserDefaults setBool:split forKey:@"split"];
@@ -446,6 +446,7 @@ static Keyboard *keyboard;
     if (rise.up != shown) [self settleAfter:0];
     if (rise.mode != ERHAI_OSK_AUTO) return;
     IMKInputController *controller = focus;
+    const unsigned dismissals = rise.dismissals;
     const BOOL asks = !rise.up && rise.text;
     const NSRange before = asks ? controller.client.selectedRange : NSMakeRange(NSNotFound, 0);
     for (NSNumber *after in @[@0.25, @(NSEvent.doubleClickInterval + 0.1)]) {
@@ -460,7 +461,8 @@ static Keyboard *keyboard;
             [nothing sendEventWithOptions:NSAppleEventSendNoReply | NSAppleEventSendNeverInteract timeout:0 error:nil];
             if (!asks || self->rise.up || self->focus != controller) return;
             const NSRange now = controller.client.selectedRange;
-            erhai_osk_looked(&self->rise, now.length, !NSEqualRanges(now, before), !controller.client.length);
+            erhai_osk_looked(&self->rise, dismissals, now.length,
+                              !NSEqualRanges(now, before), !controller.client.length);
             if (self->rise.up) [self settleAfter:0];
         });
     }
@@ -490,7 +492,8 @@ static Keyboard *keyboard;
 }
 
 - (void)toggle {
-    rise.up = !rise.up;
+    if (rise.up) erhai_osk_dismiss(&rise);
+    else rise.up = true;
     [self settleAfter:0];
 }
 
