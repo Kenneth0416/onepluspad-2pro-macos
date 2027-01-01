@@ -290,6 +290,43 @@ static ErhaiOskRise touchedText(bool comes = false) {
     return k;
 }
 
+static void testScroll() {
+    ErhaiOskRise k = touchedText();
+    erhai_osk_put(&k, true);
+    erhai_osk_touched(&k, true);
+    const unsigned finger = k.finger;
+    auto start = tapAt(k, 110, 115);
+    assert(!erhai_osk_may_scroll(start));
+    start.y = 300;
+    assert(erhai_osk_may_scroll(start));
+    start.caret = kNone;
+    assert(!erhai_osk_may_scroll(start));
+    assert(!erhai_osk_vertical(0, ERHAI_OSK_TAP) && !erhai_osk_vertical(8, 8));
+    assert(!erhai_osk_vertical(-40, 30) && !erhai_osk_vertical(30, -30));
+    assert(erhai_osk_vertical(1, nextafter(ERHAI_OSK_TAP, INFINITY)) && erhai_osk_vertical(1, -60));
+    for (auto place : {ERHAI_OSK_UNASKED, ERHAI_OSK_UNTOLD, ERHAI_OSK_IN_TEXT, ERHAI_OSK_BESIDE_TEXT}) {
+        assert(!erhai_osk_scrolled(&k, finger, &place, true, true) && place == ERHAI_OSK_UNTOLD && k.up);
+    }
+    auto origin = ERHAI_OSK_IN_SCROLL;
+    assert(!erhai_osk_scrolled(&k, finger, &origin, false, false));
+    assert(!erhai_osk_scrolled(&k, finger, &origin, true, true) && k.up);
+    origin = ERHAI_OSK_IN_SCROLL;
+    assert(!erhai_osk_scrolled(&k, finger, &origin, true, false) && k.up);
+    for (const auto after : {+[](ErhaiOskRise *r) { erhai_osk_touched(r, true); }, +[](ErhaiOskRise *r) { erhai_osk_touched(r, false); },
+                             +[](ErhaiOskRise *r) { erhai_osk_unwatch(r, r->finger); }, +[](ErhaiOskRise *r) { erhai_osk_focus(r, true); },
+                             +[](ErhaiOskRise *r) { erhai_osk_focus(r, false); }, +[](ErhaiOskRise *r) { erhai_osk_put(r, true); }}) {
+        ErhaiOskRise other = k;
+        after(&other);
+        assert(!erhai_osk_scrolled(&other, finger, &origin, true, true) && other.up);
+    }
+    const ErhaiOskLook before = tapAt(k, 110, 115);
+    assert(erhai_osk_scrolled(&k, finger, &origin, true, true));
+    assert(!k.up && k.text && !k.watched && k.finger != finger);
+    assert(!raises(k, before, ERHAI_OSK_IN_TEXT));
+    erhai_osk_touched(&k, true);
+    assert(raises(k, tapAt(k, 110, 115), ERHAI_OSK_IN_TEXT));
+}
+
 // On a desktop only a finger in a text raises the keyboard (#1129). Every place of the finger with everything that is seen of it.
 static void testLook() {
     for (const auto place : {ERHAI_OSK_IN_TEXT, ERHAI_OSK_BESIDE_TEXT, ERHAI_OSK_UNTOLD})
@@ -437,6 +474,7 @@ int main() {
     testLocked();
     testRise();
     testLook();
+    testScroll();
     testFinger();
     testSystemKeyboard();
     std::puts("osk policy PASS");

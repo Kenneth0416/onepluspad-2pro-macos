@@ -91,7 +91,12 @@ typedef struct {
     unsigned count;
     BOOL down;
     double x, y;  // from the top left corner of the main display
+    BOOL pen;
 } Contact;
+
+static BOOL stayed(Contact start, Contact now) {
+    return now.count == 1 && hypot(now.x - start.x, now.y - start.y) <= ERHAI_OSK_TAP;
+}
 
 static CFIndex valueOf(IOHIDDeviceRef device, IOHIDElementRef element) {
     IOHIDValueRef value = NULL;
@@ -174,7 +179,7 @@ static id attributeOf(id element, CFStringRef name, CFTypeID type) {
 }
 
 // By what is in front there: a toolbar or a menu over the text is not the text.
-static enum ErhaiOskPlace placeOf(ErhaiOskLook finger) {
+static enum ErhaiOskPlace placeOf(ErhaiOskLook finger, BOOL reading) {
     id everything = CFBridgingRelease(AXUIElementCreateSystemWide());
     id text = attributeOf(everything, kAXFocusedUIElementAttribute, AXUIElementGetTypeID());
     id role = text ? attributeOf(text, kAXRoleAttribute, CFStringGetTypeID()) : nil;
@@ -186,9 +191,40 @@ static enum ErhaiOskPlace placeOf(ErhaiOskLook finger) {
         !erhai_osk_holds(size.width, size.height, finger.caret) ||
         AXUIElementCopyElementAtPosition((__bridge AXUIElementRef)everything, (float)finger.x, (float)finger.y, &front) || !front)
         return ERHAI_OSK_UNTOLD;
-    for (id part = CFBridgingRelease(front); part; part = attributeOf(part, kAXParentAttribute, AXUIElementGetTypeID()))
+    id hit = CFBridgingRelease(front), window = nil;
+    BOOL scroll = NO;
+    if (reading) {
+        id position = attributeOf(text, kAXPositionAttribute, AXValueGetTypeID());
+        window = attributeOf(text, kAXWindowAttribute, AXUIElementGetTypeID());
+        CGPoint origin;
+        if (!position || !AXValueGetValue((__bridge AXValueRef)position, kAXValueTypeCGPoint, &origin) ||
+            CGRectContainsPoint((CGRect){origin, size}, CGPointMake(finger.x, finger.y)) ||
+            ![window isEqual:attributeOf(hit, kAXWindowAttribute, AXUIElementGetTypeID())]) return ERHAI_OSK_UNTOLD;
+    }
+    for (id part = hit; part; part = attributeOf(part, kAXParentAttribute, AXUIElementGetTypeID())) {
         if (CFEqual((__bridge CFTypeRef)part, (__bridge CFTypeRef)text)) return ERHAI_OSK_IN_TEXT;
+        if (!reading) continue;
+        if ([window isEqual:part]) return scroll ? ERHAI_OSK_IN_SCROLL : ERHAI_OSK_UNTOLD;
+        id kind = attributeOf(part, kAXRoleAttribute, CFStringGetTypeID());
+        // A scroll view can itself be inside an editor.
+        if (part != hit && [kind isEqual:(__bridge id)kAXScrollAreaRole]) scroll = YES;
+        else if (![@[(__bridge id)kAXGroupRole, (__bridge id)kAXStaticTextRole, @"AXWebArea"] containsObject:kind ?: @""])
+            return ERHAI_OSK_UNTOLD;
+    }
     return ERHAI_OSK_BESIDE_TEXT;
+}
+
+// An application may take its time to answer.
+static void askPlace(ErhaiOskLook finger, BOOL reading, void (^answer)(enum ErhaiOskPlace)) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        const enum ErhaiOskPlace place = placeOf(finger, reading);
+        dispatch_async(dispatch_get_main_queue(), ^{ answer(place); });
+    });
+}
+
+static NSUInteger insertionPoint(id<IMKTextInput> client) {
+    const NSRange range = client.selectedRange;
+    return range.length || client.markedRange.length ? NSNotFound : range.location;
 }
 
 @interface KeyView : NSView
@@ -205,6 +241,7 @@ static enum ErhaiOskPlace placeOf(ErhaiOskLook finger) {
 @end
 
 @interface Keyboard : NSObject <CAAnimationDelegate>
+- (void)stopWatching;
 - (void)press:(unsigned)key at:(NSTimeInterval)time;
 - (void)lift:(unsigned)key at:(NSTimeInterval)time;
 - (void)enter:(TouchKeyboardController *)controller client:(id<IMKTextInput>)client;
@@ -231,6 +268,7 @@ static Keyboard *keyboard;
 // AppKit gives a finger to gesture recognizers only, and to a view without one the clicks it makes of it.
 @implementation KeyTouches
 - (void)touchesBeganWithEvent:(NSEvent *)event {
+    [keyboard stopWatching];
     [(KeyView *)self.view touches:event];
     if (self.state == NSGestureRecognizerStatePossible) self.state = NSGestureRecognizerStateBegan;
 }
@@ -413,7 +451,7 @@ static Keyboard *keyboard;
     pens = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown handler:^(NSEvent *event) {
         if (event.subtype != NSEventSubtypeTabletPoint) return;
         const CGPoint at = CGEventGetLocation(event.CGEvent);
-        [self touchedElsewhere:^{ return (Contact){1, (NSEvent.pressedMouseButtons & 1) != 0, at.x, at.y}; }];
+        [self touchedElsewhere:^{ return (Contact){1, (NSEvent.pressedMouseButtons & 1) != 0, at.x, at.y, YES}; }];
     }];
     if (desktop) watchScreenshotKeys(^{ [self takeScreenshot]; });
     notify_register_check([NSString stringWithFormat:@ERHAI_OSK_SEEN_FORMAT, getuid()].UTF8String, &seenToken);
@@ -560,6 +598,15 @@ static Keyboard *keyboard;
 
 #pragma mark Coming and going
 
+// After a finger on a key or a rotation, the screen's last position cannot tell how far the earlier finger went.
+- (void)stopWatching {
+    if (rise.up) erhai_osk_unwatch(&rise, rise.finger);
+}
+
+- (ErhaiOskRect)caretBounds {
+    return (ErhaiOskRect){NSMinX(caret), topOf(NSMaxY(caret)), NSWidth(caret), NSHeight(caret)};
+}
+
 // AppKit looks for a new text field after an event of the application's queue, and what a finger does never passes through that:
 // a web page, one view with many fields, would keep the focus change to itself until the next key. An event without a meaning, the
 // one a script launches a running application with, makes AppKit look. A tap ends before the press gesture takes it for more than
@@ -573,6 +620,19 @@ static Keyboard *keyboard;
     if (rise.mode != ERHAI_OSK_AUTO) return;
     under = windowAt(press);
     const unsigned finger = rise.finger;
+    __block enum ErhaiOskPlace origin = ERHAI_OSK_UNASKED;
+    TouchKeyboardController *controller = rise.up && rise.watched && rise.text && !press.pen ? focus : nil;
+    id<IMKTextInput> client = controller.client;
+    const ErhaiOskLook start = {.x = press.x, .y = press.y, .caret = client ? [self caretBounds] : (ErhaiOskRect){0}};
+    const NSUInteger point = erhai_osk_may_scroll(start) && isWindowOf(under, client.bundleIdentifier) ?
+                             insertionPoint(client) : NSNotFound;
+    if (point != NSNotFound) {
+        // Ask before the drag can move a control out from under the finger.
+        askPlace(start, YES, ^(enum ErhaiOskPlace place) {
+            if (origin != ERHAI_OSK_UNASKED || self->rise.finger != finger || !self->rise.watched) return;
+            origin = place == ERHAI_OSK_IN_SCROLL && stayed(self->press, self->contact()) ? place : ERHAI_OSK_UNTOLD;
+        });
+    }
     const NSTimeInterval last = NSEvent.doubleClickInterval + 0.1;
     for (NSNumber *after in @[@0.25, @(last)])
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(after.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -582,7 +642,18 @@ static Keyboard *keyboard;
                         targetDescriptor:[NSAppleEventDescriptor descriptorWithProcessIdentifier:front]
                                 returnID:kAutoGenerateReturnID transactionID:kAnyTransactionID];
             [nothing sendEventWithOptions:NSAppleEventSendNoReply | NSAppleEventSendNeverInteract timeout:0 error:nil];
-            if (self->rise.finger == finger) [self look];
+            if (self->rise.finger != finger) return;
+            if (!self->rise.up) {
+                [self look];
+                return;
+            }
+            if (point == NSNotFound || origin == ERHAI_OSK_UNTOLD || self->focus != controller || !self->rise.watched) return;
+            const Contact now = self->contact(), first = self->press;
+            const BOOL vertical = erhai_osk_vertical(now.x - first.x, now.y - first.y);
+            const BOOL clear = now.count == 1 && (now.down || vertical) && windowAt(first) == self->under &&
+                               insertionPoint(client) == point;
+            if (origin == ERHAI_OSK_UNASKED && clear && now.down && stayed(first, now)) return;
+            if (erhai_osk_scrolled(&self->rise, finger, &origin, clear, vertical)) [self settle];
         });
     // Until the focus has had the time to come after the last of those events. What gets it later was not touched.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((last + kNextField) * NSEC_PER_SEC)), dispatch_get_main_queue(),
@@ -601,24 +672,20 @@ static Keyboard *keyboard;
         .finger = rise.finger,
         .x = press.x,
         .y = press.y,
-        .stays = now.count == 1 && hypot(now.x - press.x, now.y - press.y) <= ERHAI_OSK_TAP && windowAt(press) == under,
+        .stays = stayed(press, now) && windowAt(press) == under,
         .lifted = !now.down,
         .inside = isWindowOf(under, client.bundleIdentifier),
         .selection = range.location != NSNotFound && range.length != 0,
-        .caret = {NSMinX(caret), topOf(NSMaxY(caret)), NSWidth(caret), NSHeight(caret)},
+        .caret = [self caretBounds],
     };
     if (erhai_osk_looked(&rise, seen, ERHAI_OSK_UNASKED)) {
         if (rise.up) [self settle];
         return;
     }
-    // An application may take its time to answer.
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        const enum ErhaiOskPlace place = placeOf(seen);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (self->focus != controller) return;
-            erhai_osk_looked(&self->rise, seen, place);
-            if (self->rise.up) [self settle];
-        });
+    askPlace(seen, NO, ^(enum ErhaiOskPlace place) {
+        if (self->focus != controller) return;
+        erhai_osk_looked(&self->rise, seen, place);
+        if (self->rise.up) [self settle];
     });
 }
 
@@ -674,6 +741,7 @@ static Keyboard *keyboard;
 }
 
 - (void)screenChanged {
+    [self stopWatching];
     [self letGo];
     [self settle];
     // The slide up, and the lock screen's own coming.

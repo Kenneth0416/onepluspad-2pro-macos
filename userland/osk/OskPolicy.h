@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -247,7 +248,35 @@ typedef struct {
 } ErhaiOskLook;
 
 // What the application says of that place, as it would to an assistive tool.
-enum ErhaiOskPlace { ERHAI_OSK_UNASKED, ERHAI_OSK_IN_TEXT, ERHAI_OSK_BESIDE_TEXT, ERHAI_OSK_UNTOLD };
+enum ErhaiOskPlace { ERHAI_OSK_UNASKED, ERHAI_OSK_IN_TEXT, ERHAI_OSK_BESIDE_TEXT, ERHAI_OSK_UNTOLD, ERHAI_OSK_IN_SCROLL };
+
+static inline bool erhai_osk_at_caret(ErhaiOskLook now) {
+    const ErhaiOskRect c = now.caret;
+    return c.height > 0 && now.x >= c.x - ERHAI_OSK_TAP && now.x <= c.x + c.width + ERHAI_OSK_TAP &&
+           now.y >= c.y - ERHAI_OSK_TAP && now.y <= c.y + c.height + ERHAI_OSK_TAP;
+}
+
+// A client with no line height cannot tell a visible editor from a hidden one.
+static inline bool erhai_osk_may_scroll(ErhaiOskLook start) {
+    return start.caret.height > 0 && !erhai_osk_at_caret(start);
+}
+
+// AppKit's pan counts each axis separately (NSPanGestureRecognizer, _touchTranslationBeginsPan:). Leave the boundary to taps.
+static inline bool erhai_osk_vertical(double dx, double dy) {
+    return fabs(dy) > ERHAI_OSK_TAP && fabs(dy) > fabs(dx);
+}
+
+// A late hit may be what scrolled into view. Neither that nor a selection ending can turn an earlier look into a scroll.
+static inline bool erhai_osk_scrolled(ErhaiOskRise *k, unsigned finger, enum ErhaiOskPlace *origin, bool clear, bool vertical) {
+    if (*origin != ERHAI_OSK_IN_SCROLL || !clear) {
+        *origin = ERHAI_OSK_UNTOLD;
+        return false;
+    }
+    if (!vertical) return false;
+    if (finger != k->finger || !k->watched || !k->up || !k->text || k->entered) return false;
+    erhai_osk_put(k, false);
+    return true;
+}
 
 // Whether the box of the focus can be that of the text one sees. An editor that draws its text itself has the focus in a small or
 // hidden one of its own.
@@ -262,9 +291,7 @@ static inline bool erhai_osk_looked(ErhaiOskRise *k, ErhaiOskLook now, enum Erha
     const bool taps = now.stays && (k->entered || (now.lifted && !now.selection));
     if (now.finger != k->finger || k->up || !k->text || !taps || !(k->watched || place)) return true;
     const ErhaiOskRect c = now.caret;
-    const bool atCaret = c.height > 0 && now.x >= c.x - ERHAI_OSK_TAP && now.x <= c.x + c.width + ERHAI_OSK_TAP &&
-                         now.y >= c.y - ERHAI_OSK_TAP && now.y <= c.y + c.height + ERHAI_OSK_TAP;
-    if (!place && !atCaret) return false;
+    if (!place && !erhai_osk_at_caret(now)) return false;
     const bool onLine = c.height > 0 && now.y >= c.y - ERHAI_OSK_AIM && (k->entered || now.y <= c.y + c.height + ERHAI_OSK_AIM);
     k->up = !place || place == ERHAI_OSK_IN_TEXT || (place == ERHAI_OSK_UNTOLD && now.inside && onLine);
     return true;
