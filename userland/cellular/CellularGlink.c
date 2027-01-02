@@ -54,10 +54,14 @@ static int enqueue(void *context, const uint8_t *frame, uint32_t n)
 				i = CELL_IMS_REG;
 			if (i == CELL_WDS && m->link.waiting[CELL_WDS_SETTINGS] == transaction(frame))
 				i = CELL_WDS_SETTINGS;
-			unsigned bytes = QCOM_QMI_HEADER + (i == CELL_WDS_SETTINGS ? CELL_WDS_FILTER_BYTES : 0);
+			uint8_t id = frame[QCOM_QRTR_HEADER + 3];
+			int action = i == CELL_WDS && (id == CELL_WDS_START_DEFAULT || id == CELL_WDS_STOP_OWNED);
+			unsigned bytes = QCOM_QMI_HEADER + (i == CELL_WDS_SETTINGS ? CELL_WDS_FILTER_BYTES :
+							    action && id == CELL_WDS_STOP_OWNED ? 7 : 0);
 
 			if (word(frame, PAYLOAD) != bytes || n != QCOM_QRTR_HEADER + ((bytes + 3u) & ~3u) ||
-			    !m->link.waiting[i] || m->link.waiting[i] != transaction(frame))
+			    (action ? !cell_wds_queued(&m->link, transaction(frame), id) :
+			     !m->link.waiting[i] || m->link.waiting[i] != transaction(frame)))
 				return -1;
 			slot = &m->query[i];
 		} else {
@@ -73,6 +77,7 @@ static void offline(struct cell_mpss *m)
 {
 	if (m->link.router.send) {
 		m->serial = m->link.serial;
+		m->wds_sequence = m->link.session.sequence;
 		m->map_generation = m->link.map.generation;
 		m->use_settings = m->link.status.source[CELL_WDS_SETTINGS] != CELL_OFFLINE;
 	}
@@ -81,7 +86,7 @@ static void offline(struct cell_mpss *m)
 	for (unsigned i = 0; i < CELL_VOICE_PORTS; i++)
 		m->resume[i].length = 0;
 	for (unsigned i = 0; i < CELL_STATUS_COUNT; i++)
-		m->query[i].length = 0;
+		m->query[i] = (struct cell_mpss_frame){ 0 };
 }
 
 static void state(void *context, QcomGlinkChannel *channel, int up)
@@ -95,6 +100,7 @@ static void state(void *context, QcomGlinkChannel *channel, int up)
 		m->link.serial = m->serial;
 		if (m->control)
 			cell_control_attach(&m->link, m->control);
+		m->link.session.sequence = m->wds_sequence;
 		m->link.map.generation = m->map_generation;
 		if (m->use_settings)
 			m->link.status.source[CELL_WDS_SETTINGS] = CELL_STALE;
@@ -127,7 +133,7 @@ static void receive(void *context, QcomGlinkChannel *channel, const uint8_t *fra
 			continue;
 		if (i < CELL_VOICE_PORTS)
 			m->resume[i].length = 0;
-		m->query[i].length = 0;
+		m->query[i] = (struct cell_mpss_frame){ 0 };
 	}
 }
 
@@ -211,13 +217,24 @@ enum cell_mpss_state cell_mpss_drain(struct cell_mpss *m)
 
 			if (!slot->length)
 				continue;
+			uint8_t id = pass ? slot->bytes[QCOM_QRTR_HEADER + 3] : 0;
+			int action = i == CELL_WDS && (id == CELL_WDS_START_DEFAULT || id == CELL_WDS_STOP_OWNED);
+			uint16_t tid = pass ? transaction(slot->bytes) : 0;
+
 			if (word(slot->bytes, TO_NODE) != m->link.router.remote_node ||
 			    word(slot->bytes, TO_PORT) != m->link.remote[i] ||
-			    (pass && transaction(slot->bytes) != m->link.waiting[i])) {
-				slot->length = 0;
+			    (action ? !cell_wds_queued(&m->link, tid, id) : pass && tid != m->link.waiting[i])) {
+				*slot = (struct cell_mpss_frame){ 0 };
 				continue;
 			}
 			rc = transmit(m, slot);
+			if (action && rc == CELL_MPSS_READY) {
+				*slot = (struct cell_mpss_frame){ 0 };
+				if (cell_wds_submitted(&m->link, tid, id)) {
+					offline(m);
+					return CELL_MPSS_ERROR;
+				}
+			}
 		}
 	for (unsigned i = 0; m->link.control && rc == CELL_MPSS_READY && i < m->link.ports; i++) {
 		struct cell_action *a = cell_action_for(m->link.control, i);

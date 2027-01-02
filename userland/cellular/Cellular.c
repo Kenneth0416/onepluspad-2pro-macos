@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "Cellular.h"
 #include "CellularControl.h"
+#include "CellularWDSInternal.h"
 
 /* libqmi 1cad4859 qmi-enums.h:106–138 and the service definitions
  * listed in README.md. Only Current Settings carries a filter TLV. */
@@ -277,6 +278,8 @@ static void clear_source(struct cell_link *link, unsigned i, enum cell_result re
 {
 	struct cell_status *s = &link->status;
 
+	if (i <= CELL_WDS && (result != CELL_PENDING || link->session.transaction))
+		wds_lost(link);
 	/* Block traffic during a refresh. Any failed or lost source ends the binding. */
 	if ((i == CELL_UIM || i == CELL_NAS || i == CELL_WDS) &&
 	    (result != CELL_PENDING || link->waiting[CELL_WDS_SETTINGS]))
@@ -333,6 +336,10 @@ static void receive(void *context, QcomQrtr *router, uint32_t port, uint32_t nod
 	int reply = m.type == QCOM_QMI_RESPONSE;
 	if (link->control)
 		cell_control_receive(link, i, &m, complete(&m, length));
+	if (i == CELL_WDS && reply && (m.message == CELL_WDS_START_DEFAULT || m.message == CELL_WDS_STOP_OWNED)) {
+		wds_reply(link, &m, complete(&m, length));
+		return;
+	}
 	if (i == CELL_WDS && reply && m.message == messages[CELL_WDS_SETTINGS].request)
 		i = CELL_WDS_SETTINGS;
 	if (i == CELL_IMSA && link->remote[CELL_IMS_REG] &&
@@ -389,6 +396,8 @@ static void receive(void *context, QcomQrtr *router, uint32_t port, uint32_t nod
 		/* An indication supersedes the unanswered snapshot. */
 		link->waiting[i] = 0;
 		s->source[i] = CELL_VALID;
+		if (i == CELL_WDS)
+			wds_status(link);
 		return;
 	}
 invalid:
@@ -429,15 +438,26 @@ static int query(struct cell_link *link, enum cell_source i)
 
 int cell_refresh(struct cell_link *link, enum cell_source i)
 {
-	return i == CELL_WDS_SETTINGS ? -1 : query(link, i);
+	if (i == CELL_WDS_SETTINGS || (i == CELL_WDS && link && link->session.transaction))
+		return -1;
+	return query(link, i);
 }
 
 int cell_wds_request(struct cell_link *link, uint64_t generation)
 {
-	if (!link || link->map.exclusive || generation <= link->map.generation ||
+	if (!link || link->map.exclusive || link->session.transaction ||
 	    link->waiting[CELL_WDS_SETTINGS] || !link->remote[CELL_WDS_SETTINGS] ||
 	    cell_bearer_state(&link->status) != CELL_BEARER_READY)
 		return -1;
+	struct cell_wds_session *s = &link->session;
+	int reserved = s->phase == CELL_WDS_OWNED && s->first_settings && s->generation == generation;
+
+	if (generation <= link->map.generation && !reserved)
+		return -1;
+	if (s->phase == CELL_WDS_OWNED) {
+		s->generation = generation;
+		s->first_settings = s->reconfigured = 0;
+	}
 	link->map = (struct cell_map_route){ .generation = generation };
 	return query(link, CELL_WDS_SETTINGS);
 }

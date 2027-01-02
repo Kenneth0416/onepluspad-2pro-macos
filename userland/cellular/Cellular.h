@@ -4,6 +4,7 @@
 
 #include "QcomQrtr.h"
 #include "CellularMap.h"
+#include "CellularWDS.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -108,6 +109,7 @@ struct cell_link {
 	struct cell_ip_settings settings;
 	struct cell_map_sink *sink;
 	struct cell_control *control;
+	struct cell_wds_session session;
 };
 
 int cell_start(struct cell_link *link, QcomQrtrSend queue, void *context,

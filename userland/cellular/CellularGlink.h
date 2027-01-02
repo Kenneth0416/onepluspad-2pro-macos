@@ -14,7 +14,7 @@ struct cell_mpss_route {
 };
 
 /* QcomQrtr.c control() carries the command and four words. The only
- * outgoing QMI payloads are shorter status requests, including the WDS filter. */
+ * outgoing QMI payloads are shorter, including the WDS filter and Stop. */
 struct cell_mpss_frame {
 	uint8_t bytes[QCOM_QRTR_HEADER + 5 * sizeof(uint32_t)];
 	uint8_t length;
@@ -29,7 +29,7 @@ struct cell_mpss {
 	struct cell_mpss_frame hello, resume[CELL_VOICE_PORTS], query[CELL_STATUS_COUNT];
 	uint32_t voice_instance;
 	uint8_t watch_voice, use_settings;
-	uint16_t serial;
+	uint16_t serial, wds_sequence;
 	uint64_t map_generation;
 };
 
