@@ -279,7 +279,7 @@ static void clear_source(struct cell_link *link, unsigned i, enum cell_result re
 {
 	struct cell_status *s = &link->status;
 
-	if (i <= CELL_WDS && (result != CELL_PENDING || link->session.transaction))
+	if (i <= CELL_WDS && (result != CELL_PENDING || link->session.transaction || link->mux.transaction))
 		wds_lost(link);
 	/* Block traffic during a refresh. Any failed or lost source ends the binding. */
 	if ((i == CELL_UIM || i == CELL_NAS || i == CELL_WDS) &&
@@ -337,6 +337,10 @@ static void receive(void *context, QcomQrtr *router, uint32_t port, uint32_t nod
 	int reply = m.type == QCOM_QMI_RESPONSE;
 	if (link->control)
 		cell_control_receive(link, i, &m, complete(&m, length));
+	if (i == CELL_WDS && reply && (m.message == CELL_WDS_BIND_MUX || m.message == CELL_WDS_SET_FAMILY)) {
+		cell_mux_reply(link, &m, complete(&m, length));
+		return;
+	}
 	if (i == CELL_WDS && reply && (m.message == CELL_WDS_START_DEFAULT || m.message == CELL_WDS_STOP_OWNED)) {
 		wds_reply(link, &m, complete(&m, length));
 		return;
@@ -439,7 +443,7 @@ static int query(struct cell_link *link, enum cell_source i)
 
 int cell_refresh(struct cell_link *link, enum cell_source i)
 {
-	if (i == CELL_WDS_SETTINGS || (i == CELL_WDS && link && link->session.transaction))
+	if (i == CELL_WDS_SETTINGS || (i == CELL_WDS && link && (link->session.transaction || link->mux.transaction)))
 		return -1;
 	return query(link, i);
 }

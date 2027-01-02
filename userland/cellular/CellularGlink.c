@@ -20,6 +20,18 @@ static uint16_t transaction(const uint8_t *frame)
 	return qmi[1] | qmi[2] << 8;
 }
 
+/* QMI message bodies, excluding the 7-byte header. See CellularMux.c and CellularWDS.c. */
+static int action_size(uint8_t id)
+{
+	switch (id) {
+	case CELL_WDS_BIND_MUX: return 15;
+	case CELL_WDS_SET_FAMILY: return 4;
+	case CELL_WDS_START_DEFAULT: return 0;
+	case CELL_WDS_STOP_OWNED: return 7;
+	default: return -1;
+	}
+}
+
 /* The GLINK callback must finish and return the receive intent before
  * attempting transmission. Preserve one query per outstanding transaction
  * and one acknowledgement per flow (Linux qrtr_tx_resume resets the count). */
@@ -59,9 +71,9 @@ static int enqueue(void *context, const uint8_t *frame, uint32_t n)
 			if (i == CELL_WDS && m->link.waiting[CELL_WDS_SETTINGS] == transaction(frame))
 				i = CELL_WDS_SETTINGS;
 			uint8_t id = frame[QCOM_QRTR_HEADER + 3];
-			int action = i == CELL_WDS && (id == CELL_WDS_START_DEFAULT || id == CELL_WDS_STOP_OWNED);
+			int action = i == CELL_WDS && action_size(id) >= 0;
 			unsigned bytes = QCOM_QMI_HEADER + (i == CELL_WDS_SETTINGS ? CELL_WDS_FILTER_BYTES :
-							    action && id == CELL_WDS_STOP_OWNED ? 7 : 0);
+							    action ? (unsigned)action_size(id) : 0);
 
 			if (word(frame, PAYLOAD) != bytes || n != QCOM_QRTR_HEADER + ((bytes + 3u) & ~3u) ||
 			    (action ? !cell_wds_queued(&m->link, transaction(frame), id) :
@@ -239,7 +251,7 @@ enum cell_mpss_state cell_mpss_drain(struct cell_mpss *m)
 			if (!slot->length)
 				continue;
 			uint8_t id = pass ? slot->bytes[QCOM_QRTR_HEADER + 3] : 0;
-			int action = i == CELL_WDS && (id == CELL_WDS_START_DEFAULT || id == CELL_WDS_STOP_OWNED);
+			int action = i == CELL_WDS && action_size(id) >= 0;
 			uint16_t tid = pass ? transaction(slot->bytes) : 0;
 
 			if (word(slot->bytes, TO_NODE) != m->link.router.remote_node ||

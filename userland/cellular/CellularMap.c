@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "Cellular.h"
+#include "CellularWda.h"
 
 /* Linux v6.18 rmnet.rst:30-54,183-194, include/linux/if_rmnet.h:10-23.
  * A plain header has just a 6-bit pad count, MUX and BE16 padded length. */
@@ -37,7 +38,7 @@ static int matches(const struct cell_link *link, const struct cell_map_route *r)
 
 int cell_map_bind(struct cell_link *link, const struct cell_map_route *r)
 {
-	if (!link || !r || link->map.exclusive)
+	if (!link || !r || link->map.exclusive || !cell_mux_map_allowed(link, r))
 		return -1;
 	struct cell_map_route confirmed = *r;
 
@@ -61,6 +62,8 @@ int cell_map_bind(struct cell_link *link, const struct cell_map_route *r)
 		return -1;
 	link->map = *r;
 	link->status.data_families = r->families;
+	if (link->mux.phase == CELL_MUX_READY)
+		link->wda->bound = 1;
 	return 0;
 }
 

@@ -13,10 +13,10 @@ struct cell_mpss_route {
 	uint32_t node, first_port, instances[CELL_SOURCES];
 };
 
-/* QcomQrtr.c control() carries the command and four words. The only
- * outgoing QMI payloads are shorter, including the WDS filter and Stop. */
+/* WDS Bind Mux uses 7 + 15 bytes, rounded up to a QRTR word. Larger
+ * WMS and VOICE requests have their own per-service control slots. */
 struct cell_mpss_frame {
-	uint8_t bytes[QCOM_QRTR_HEADER + 5 * sizeof(uint32_t)];
+	uint8_t bytes[QCOM_QRTR_HEADER + 6 * sizeof(uint32_t)];
 	uint8_t length;
 };
 

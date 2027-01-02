@@ -9,7 +9,10 @@ extern "C" {
 #endif
 struct cell_link;
 
-enum cell_wds_action { CELL_WDS_START_DEFAULT = 0x20, CELL_WDS_STOP_OWNED = 0x21 };
+enum cell_wds_action {
+	CELL_WDS_BIND_MUX = 0xa2, CELL_WDS_SET_FAMILY = 0x4d,
+	CELL_WDS_START_DEFAULT = 0x20, CELL_WDS_STOP_OWNED = 0x21
+};
 enum cell_wds_phase {
 	CELL_WDS_IDLE, CELL_WDS_STARTING, CELL_WDS_OWNED, CELL_WDS_STOPPING,
 	CELL_WDS_ENDED, CELL_WDS_REJECTED, CELL_WDS_UNCERTAIN

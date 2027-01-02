@@ -22,12 +22,14 @@ static void finish(struct cell_link *link, enum cell_wds_phase phase)
 {
 	struct cell_wds_session *s = &link->session;
 
+	cell_mux_lost(link);
 	*s = (struct cell_wds_session){ .phase = phase, .sequence = s->sequence, .generation = s->generation };
 	cell_map_unbind(link, link->map.generation);
 }
 
 void wds_lost(struct cell_link *link)
 {
+	cell_mux_lost(link);
 	if (link->session.provider)
 		finish(link, CELL_WDS_UNCERTAIN);
 }
@@ -59,6 +61,8 @@ void cell_wds_timeout(struct cell_link *link, uint16_t transaction)
 
 int cell_wds_queued(const struct cell_link *link, uint16_t transaction, uint16_t message)
 {
+	if (message == CELL_WDS_BIND_MUX || message == CELL_WDS_SET_FAMILY)
+		return cell_mux_queued(link, transaction, message);
 	if (!link || !transaction || !same_client(link))
 		return 0;
 	const struct cell_wds_session *s = &link->session;
@@ -73,6 +77,8 @@ int cell_wds_queued(const struct cell_link *link, uint16_t transaction, uint16_t
 
 int cell_wds_submitted(struct cell_link *link, uint16_t transaction, uint16_t message)
 {
+	if (message == CELL_WDS_BIND_MUX || message == CELL_WDS_SET_FAMILY)
+		return cell_mux_submitted(link, transaction, message);
 	if (!cell_wds_queued(link, transaction, message))
 		return -1;
 	link->session.submitted = 1;
@@ -133,6 +139,8 @@ static int action(struct cell_link *link, const struct cell_wds_provider *p, uin
 
 int cell_wds_start(struct cell_link *link, const struct cell_wds_provider *provider, uint64_t generation)
 {
+	if (!cell_mux_start_allowed(link, provider, generation))
+		return -1;
 	return action(link, provider, generation, CELL_WDS_START_DEFAULT);
 }
 
@@ -143,6 +151,7 @@ int cell_wds_stop(struct cell_link *link, const struct cell_wds_provider *provid
 
 void wds_status(struct cell_link *link)
 {
+	cell_mux_status(link);
 	struct cell_wds_session *s = &link->session;
 
 	if (!s->provider)
