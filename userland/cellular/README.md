@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # Sm8750Cellular 蜂窝状态、MAP 数据与短信文本
 
-**已接入公开 GLINK 接收、QRTR 状态、普通 MAP v1 数据帧、短信文本编解码、可选通话状态及 macOS 网络服务变化通知。** [一加 13 上游支持表](https://github.com/yzddmr6/oneplus13-macos/blob/c498efb4bbafe668628a8542766c61fc3ac18fcc/README.md#L88)仍列蜂窝为不支持。这里没有访问手机、基带、分区、用户账户或真实网络。没有发起移动数据会话、收发短信或拨打电话。PJZ110 国行 16 GB + 512 GB、ColorOS 16.0.10 的可用服务实例、所选卡及实际网络状态均未知。
+**PJZ110 开发分支，未上真机。** [一加 13 上游支持表](https://github.com/yzddmr6/oneplus13-macos/blob/c498efb4bbafe668628a8542766c61fc3ac18fcc/README.md#L88)仍列蜂窝为不支持。下表描述基础查询。平台接入后，获授权的本机客户端还可请求联网、发短信和拨号，可能产生费用。
 
 ## 代码和调用契约
 
@@ -13,16 +13,16 @@
 | NAS 0x03 | 0x24 / 0x24 | 注册状态、分组域附着、制式位集、已注册公共陆地移动网络的 MCC、MNC 与运营商描述。可同时保留 LTE 和 NR，未据此推断组网方式 |
 | WDS 0x01 | 0x22 / 0x22 | 该客户端的承载状态和重配置提示。不能推断其他客户端的承载状态 |
 | WDS 参数（可选） | 0x2D / 无 | 只在已有会话上使用掩码 `0x0000A310`，查询地址族、地址、前缀、网关、DNS 和 MTU |
-| WMS 0x05 | 0x4A / 0x4B | 短信传输网络的注册状态。没有读取、存储和发送消息的接口 |
+| WMS 0x05 | 0x4A / 0x4B | 短信传输网络的注册状态。另有授权收发接口，新到存储短信须单次授权读取 |
 | IMSA 0x21 | 0x21 / 0x24 | IMS 上报的短信与语音服务和 WLAN、WWAN 或 IWLAN 接入情况。缺省字段保持未知 |
 | IMSA 注册（可选） | 0x20 / 0x23 | 单独记录 IMS 注册阶段、注册接入方式，与服务可用性分开 |
-| VOICE 0x09（可选） | 仅 0x2E 通知 | 汇总普通语音及 IP 语音的状态与模式。不请求可能附带号码的完整通话信息 |
+| VOICE 0x09（可选） | 0x2E 通知 | 普通语音和 IP 语音状态。授权后可查询通话列表和控制普通通话 |
 
 [Cellular.h](Cellular.h) 供一个串行执行的传输所有者使用。每次链路上线都使用新的 `struct cell_link` 和已分配的本地端口，旧链路的未送达帧必须由传输层丢弃。实例由同一订阅的实际服务选择结果给出。
 
 1. 独立 MPSS IPCRTR 端点就绪后，调用 `cell_start(link, queue, context, local_node, first_port, instances)`。实例数组按 `enum cell_source` 的 UIM、NAS、WDS、WMS、IMSA 顺序传入，采用 `version | (instance << 8)`。保留从 `first_port` 起的五个本地端口。回调只同步复制待发送帧并排队，成功返回 0，不能重入。不要将已启动的结构体移动或复制。
 2. 每个 QRTR v1 数据报调用一次 `cell_receive`。返回 0 表示已处理，1 表示已处理但仍欠流控确认，此时在可写事件中调用 `cell_flush`，返回 0 后继续收包。负值表示输入或链路不可用。读取 `link->status.source[i]` 判断对应字段是否有效。网络描述是按 `name_length` 计数的字节串，不能当作以零结尾的 C 字符串。MNC 位数为 0 时保留未知宽度。
-3. 只接受当前端口、事务和消息匹配的答复。更晚的状态通知使旧查询失效。本库不设置通知订阅。传输层已有超时事件时将保存的 `link->waiting[i]` 传入 `cell_expire(link, i, transaction)`。使用 `cell_refresh` 刷新过期、已失效或排队失败的状态。主卡变化后的旧注册和承载不能继续使用。对于选卡变更或链路重建，先停止旧端点，再用新实例启动。
+3. 只接受当前端口、事务和消息匹配的答复。更晚的状态通知使旧查询失效。运行时可订阅 SIM、NAS 和 IMSA 更新。传输层已有超时事件时将保存的 `link->waiting[i]` 传入 `cell_expire(link, i, transaction)`。使用 `cell_refresh` 刷新过期、已失效或排队失败的状态。主卡变化后的旧注册和承载不能继续使用。对于选卡变更或链路重建，先停止旧端点，再用新实例启动。
 4. 使用 [CellularNetwork.h](CellularNetwork.h) 的 `cell_macos_data_state(&link->status, bsd_name)` 读取与同一承载对应的网络服务。接口名必须由真实数据驱动提供，不可用无线局域网接口替代。仅在当前网络位置中有唯一的已启用匹配服务时查询该服务的 IPv4 和 IPv6 状态，再校验接口名并统计地址数组是否非空。不会输出地址、修改网络设置或主动发包。系统读取失败或服务冲突时返回未知。只有主卡就绪、已注册且已分组附着、WDS 已连接且无需重配、匹配服务存在已配置地址时，才返回 `CELL_CONFIGURED`。该值不证明 DNS、默认路由或互联网可达。
 5. 收到链路关闭事件时调用 `cell_stop`。释放端口和传输队列由所有者完成。
 
@@ -75,7 +75,7 @@
 make -C userland/cellular test CC=clang OUT="$PWD/build"
 ```
 
-Apple SDK 原生构建包含 [CellularNetwork.c](CellularNetwork.c)。在安装 Xcode 的 Mac 上执行，最低系统版本为 macOS 14。将 `ARCH` 切换为目标进程使用的架构，core 工程的原生工具使用 arm64e。直接并入已有进程时，将 Cellular.c、CellularGlink.c、CellularMap.c、CellularSms.c、CellularNetwork.c、QcomQrtr.c、QcomGlink.c 各编译一次，包含本目录和 `drivers/soc/power/Sm8750Power`，链接 CoreFoundation 与 SystemConfiguration。需要签名及纳入构建清单时，沿用 core 的 `tools/build-support/utilities.py`。没有已接通的传输进程，故未创建开机任务。
+在安装 Xcode 的 Mac 上构建动态库、网络服务及 launchd 配置，最低系统版本为 macOS 14。服务依赖 CoreFoundation 和 SystemConfiguration，构建本身不会安装或启动服务。
 
 ```sh
 make -C userland/cellular macos ARCH=arm64 SDKROOT="$(xcrun --sdk macosx --show-sdk-path)" OUT="$PWD/build"
@@ -89,12 +89,12 @@ llvm-otool -hv build/arm64/libSm8750Cellular.dylib build/arm64e/libSm8750Cellula
 llvm-otool -L build/arm64/libSm8750Cellular.dylib
 ```
 
-LLVM 19.1.7 已链接 arm64 Mach-O 动态库，外部依赖仅 libSystem。arm64e 用户态静态库包含六个可重定位对象。短信模块不参与内核构建。kernel 目标另编译 arm64 和 arm64e 的链路所有者归档，使用 KERNEL 以启用原有的共享内存屏障。已具有公开 XNU 和 IIG 头文件的内核工程可运行 `make -C userland/cellular iokit ARCH=arm64e KERNEL_CPPFLAGS="$KERNEL_CPPFLAGS" OUT="$PWD/build"`，生成包含 C++ 缓冲区适配器的 `libSm8750CellularIOKit.a`。内核工程已包含 QcomGlink 或 QcomQrtr 时复用同一份实现。系统网络通知代码已用 Apple 公开声明做对象编译检查。未用 Apple SDK 完成框架链接、加载与运行，也没有在手机上测量信号或网络。
+使用 XNU 和 IIG 头文件构建 `provider` 可得到含工作线程、短信和通话控制的内核可重定位对象。共享驱动构建用 `SM8750_MPSS_IPCC=1` 选择接入 MPSS 中断。平台必须提供有效的资源及授权策略，再调用 `cell_modem_start`。尚未用 Apple SDK 完成框架链接和加载。
 
 ## 硬件前提
 
-- **移动数据**。当前 [Sm8750Qrtr.c](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/82319bd5ccc740282f579674cf08b841c09c13ad/drivers/soc/power/Sm8750Power/Sm8750Qrtr.c#L2) 使用 ADSP，[WifiQrtr.h](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/82319bd5ccc740282f579674cf08b841c09c13ad/drivers/soc/wifi/Sm8750Wifi/WifiQrtr.h#L5) 使用 WLAN。仍缺可用的 MPSS 硬件端点及所有者、向 macOS 交付状态的系统服务、同订阅的实际数据承载、IPA 数据端点及实际格式确认、BSD 接口、地址和路由服务。
-- **短信**。实际收发仍缺同一订阅的 WMS 点对点服务、运营商短信中心与传输方式确认、授权收发及回执处理。没有调制解调器消息读写、自动发送或持久化。
+- **移动数据**。当前 [Sm8750Qrtr.c](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/82319bd5ccc740282f579674cf08b841c09c13ad/drivers/soc/power/Sm8750Power/Sm8750Qrtr.c#L2) 使用 ADSP，[WifiQrtr.h](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/82319bd5ccc740282f579674cf08b841c09c13ad/drivers/soc/wifi/Sm8750Wifi/WifiQrtr.h#L5) 使用 WLAN。本模块需要独立运行的 MPSS、正确的 QRTR 实例、可用的 IPA/GSI 队列及 DMA 映射。需真机验证承载、QMAP 格式和 rmnet 联网。
+- **短信**。需验证同一订阅的 WMS 点对点服务、运营商短信中心、实际收发及回执。
 - **普通语音**。仍需运营商支持的 IMS、VoLTE 或 VoNR 通话控制、语音上下行音频路由和通话麦克风联调。WWAN 与已注册不能证明通话可用，普通录音也不能替代通话上行验证。
 
 ## 来源和许可
