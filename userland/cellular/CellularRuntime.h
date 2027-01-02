@@ -15,6 +15,7 @@ struct cell_runtime_config {
 	uint32_t wda_port, wda_instance, voice_instance;
 	struct cell_uplink_config data;
 	struct cell_consumer consumer;
+	uint32_t events; /* Optional CELL_EVENTS_* status subscriptions. */
 	uint64_t request_timeout; /* same monotonic clock units as data.timeout */
 };
 struct cell_runtime_watch {
@@ -29,7 +30,7 @@ struct cell_runtime {
 	struct cell_service service;
 	struct cell_runtime_watch status[CELL_STATUS_COUNT], request[CELL_ACTION_CHANNELS];
 	uint64_t now, timeout;
-	uint32_t radios;
+	uint32_t radios, events;
 	int service_error;
 	uint8_t paused, pumped;
 };

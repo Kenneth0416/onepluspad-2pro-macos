@@ -170,7 +170,7 @@ static void changed(void *context, enum cell_source source, enum cell_control_ev
 static int can_send(void *context, enum cell_source source, uint16_t tid, uint16_t message)
 {
 	const struct cell_service *s = context;
-	if (source == CELL_NAS)
+	if (source == CELL_NAS || source == CELL_UIM || source == CELL_IMSA)
 		return !s->suspended;
 	if (!ready(s))
 		return 0;
@@ -232,6 +232,8 @@ void cell_service_pause(struct cell_service *s)
 		return;
 	s->suspended = 1;
 	if (s->link->control == &s->control) {
+		cell_control_lost(s->link, CELL_UIM);
+		cell_control_lost(s->link, CELL_IMSA);
 		cell_control_lost(s->link, CELL_NAS);
 		cell_control_lost(s->link, CELL_WMS);
 		cell_control_lost(s->link, CELL_VOICE);

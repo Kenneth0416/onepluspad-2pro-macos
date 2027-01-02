@@ -21,8 +21,28 @@ struct cell_action *cell_action_for(struct cell_control *c, unsigned source)
 	case CELL_NAS: return &c->active[0];
 	case CELL_WMS: return &c->active[1];
 	case CELL_VOICE: return &c->active[2];
+	case CELL_UIM: return &c->active[3];
+	case CELL_IMSA: return &c->active[4];
 	default: return NULL;
 	}
+}
+
+static enum cell_result subscribed(unsigned source, const QcomQmiMessage *m, int enable)
+{
+	uint32_t n;
+	const uint8_t *p = qcom_qmi_tlv(m, 2, &n);
+	if (!p || n != 4 || get16(p) > 1 || !!get16(p) != !!get16(p + 2))
+		return CELL_MALFORMED;
+	if (get16(p))
+		return CELL_REFUSED;
+	if (source == CELL_UIM) {
+		p = qcom_qmi_tlv(m, 0x10, &n);
+		if (!p || n != 4)
+			return CELL_MALFORMED;
+		if ((p[0] & 1) != enable)
+			return CELL_REFUSED;
+	}
+	return enable ? CELL_VALID : CELL_OFFLINE;
 }
 
 static void finish(struct cell_control *c, unsigned source, enum cell_control_event result,
@@ -32,8 +52,14 @@ static void finish(struct cell_control *c, unsigned source, enum cell_control_ev
 	QcomQmiMessage expired = { .transaction = a->tid, .message = a->message };
 
 	if (result != CELL_NOTICE) {
+		int monitor = a->monitor;
+		if (source < CELL_SOURCES && result == CELL_LOST)
+			c->events[source] = CELL_OFFLINE;
+		else if (source < CELL_SOURCES && monitor)
+			c->events[source] = result == CELL_REPLY && m ? subscribed(source, m, a->enable) :
+				result == CELL_BAD_REPLY ? CELL_MALFORMED : CELL_EXPIRED;
 		clear_bytes((uint8_t *)a, sizeof(*a));
-		if (source == CELL_NAS && result != CELL_REPLY) {
+		if (source == CELL_NAS && !monitor && result != CELL_REPLY) {
 			c->signal = (struct cell_signal){ 0 };
 			c->signal_state = result == CELL_LOST ? CELL_OFFLINE :
 				result == CELL_BAD_REPLY ? CELL_MALFORMED : CELL_EXPIRED;
@@ -46,7 +72,8 @@ static void finish(struct cell_control *c, unsigned source, enum cell_control_ev
 void cell_control_lost(struct cell_link *link, unsigned source)
 {
 	struct cell_action *a = cell_action_for(link->control, source);
-	if (!a)
+	if (!a || ((source == CELL_IMSA || source == CELL_UIM) && !a->tid &&
+		   link->control->events[source] == CELL_OFFLINE))
 		return;
 	if (a->tid)
 		finish(link->control, source, a->sent ? CELL_UNCERTAIN : CELL_UNSENT, NULL);
@@ -70,7 +97,8 @@ uint16_t cell_control_next(struct cell_link *link, enum cell_source source)
 		return 0;
 	do {
 		link->serial++;
-	} while (!link->serial || link->serial == link->waiting[source]);
+	} while (!link->serial || link->serial == link->waiting[source] ||
+		 (source == CELL_IMSA && link->serial == link->waiting[CELL_IMS_REG]));
 	a->reserved = link->serial;
 	return a->reserved;
 }
@@ -80,7 +108,11 @@ uint16_t cell_control_next(struct cell_link *link, enum cell_source source)
 static int allowed(unsigned source, uint16_t message, size_t bytes)
 {
 	if (source == CELL_NAS)
-		return message == 0x004f && !bytes;
+		return (message == 0x004f && !bytes) || (message == 3 && bytes == 8);
+	if (source == CELL_UIM)
+		return message == 0x2e && bytes == 7;
+	if (source == CELL_IMSA)
+		return message == 0x22 && bytes == 8;
 	if (source == CELL_WMS && message == 0x22)
 		return bytes == 12 || bytes == 16;
 	if (source == CELL_WMS)
@@ -127,6 +159,43 @@ int cell_control_submit(struct cell_link *link, enum cell_source source, uint16_
 	}
 	a->sent = !a->queued;
 	return 0;
+}
+
+/* libqmi 1cad4859 data/qmi-service-{uim:745-763,nas:395-451,
+ * imsa:129-151}. All subscriptions use the same dedicated QRTR ports
+ * as their corresponding queries. Never register a global routing rule. */
+uint16_t cell_events_request(struct cell_link *l, enum cell_source source, int enable)
+{
+	if ((source != CELL_UIM && source != CELL_NAS && source != CELL_IMSA) ||
+	    (enable != 0 && enable != 1))
+		return 0;
+	uint16_t tid = cell_control_next(l, source);
+	if (!tid)
+		return 0;
+	uint8_t value = (uint8_t)enable;
+	uint8_t body[] = { 0x10,1,0,value, 0x11,1,0,value };
+	uint16_t message = 0x22;
+	size_t bytes = sizeof body;
+	if (source == CELL_NAS) {
+		message = 3;
+		body[0] = 0x13;
+		body[4] = 0x19;
+	} else if (source == CELL_UIM) {
+		message = 0x2e;
+		body[0] = 1;
+		body[1] = 4;
+		body[4] = body[5] = 0;
+		bytes = 7;
+	}
+	if (cell_control_submit(l, source, tid, message, body, bytes)) {
+		l->control->events[source] = CELL_QUEUE_FULL;
+		return 0;
+	}
+	struct cell_action *a = cell_action_for(l->control, source);
+	a->monitor = 1;
+	a->enable = value;
+	l->control->events[source] = CELL_PENDING;
+	return tid;
 }
 
 uint16_t cell_signal_request(struct cell_link *link)
@@ -222,9 +291,9 @@ void cell_control_receive(struct cell_link *link, unsigned source, const QcomQmi
 		     (source == CELL_VOICE && m->message == 0x2e))) {
 		return;
 	}
-	if (source == CELL_NAS) {
+	if (source == CELL_NAS && (!reply || !a->monitor)) {
 		c->signal_state = signal_info(&c->signal, m);
-		if (!reply && a->tid)
+		if (!reply && a->tid && !a->monitor)
 			clear_bytes((uint8_t *)a, sizeof(*a));
 	}
 	finish(c, source, reply ? CELL_REPLY : CELL_NOTICE, m);

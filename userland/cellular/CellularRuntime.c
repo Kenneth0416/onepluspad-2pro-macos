@@ -46,6 +46,20 @@ static void pump(void *owner)
 	timers(r);
 	if (r->platform.pump)
 		r->platform.pump(r->platform.owner);
+	/* Register at most once per live service. Do not retry denials or
+	 * timeouts until the service changes or the owner explicitly asks. */
+	for (unsigned i = 0; i < CELL_SOURCES; i++)
+		if ((r->events & (1u << i)) && l->control && l->remote[i] &&
+		    l->control->events[i] == CELL_OFFLINE)
+			(void)cell_events_request(l, i, 1);
+	if (l->status.source[CELL_UIM] == CELL_VALID && l->status.sim == SIM_READY) {
+		for (unsigned i = CELL_NAS; i <= CELL_IMS_REG; i++) {
+			if (i == CELL_VOICE || !l->remote[i] || l->waiting[i] || l->status.source[i] != CELL_STALE ||
+			    (i == CELL_WDS && (l->session.provider || l->mux.provider || l->map.exclusive)))
+				continue;
+			(void)cell_refresh(l, i);
+		}
+	}
 	(void)cell_uplink_step(&r->data, r->now);
 	if (r->service.link && cell_service_pump(&r->service) < 0)
 		r->service_error = 1;
@@ -61,7 +75,7 @@ int cell_runtime_open(struct cell_runtime *r, const struct cell_runtime_config *
 		      uint8_t *storage, size_t bytes)
 {
 	if (!r || !c || r->platform.owner || !c->platform.owner || !c->platform.active ||
-	    !c->platform.ring || !c->request_timeout || c->platform.generation <= r->edge.generation)
+	    !c->platform.ring || !c->request_timeout || (c->events & ~CELL_EVENTS_ALL) || c->platform.generation <= r->edge.generation)
 		return -1;
 	struct cell_mpss_provider p = c->platform;
 	p.owner = r;
@@ -70,6 +84,7 @@ int cell_runtime_open(struct cell_runtime *r, const struct cell_runtime_config *
 	p.pump = pump;
 	r->platform = c->platform;
 	r->timeout = c->request_timeout;
+	r->events = c->events;
 	if (cell_mpss_edge_open(&r->edge, &p, &c->route, storage, bytes)) {
 		r->platform = (struct cell_mpss_provider){ 0 };
 		return -1;
@@ -147,8 +162,11 @@ void cell_runtime_sleep(struct cell_runtime *r, uint64_t generation)
 	cell_service_pause(&r->service);
 	cell_uplink_suspend(&r->data);
 	struct cell_link *l = &r->edge.client.link;
-	if (!r->service.link && l->control)
+	if (!r->service.link && l->control) {
 		cell_control_lost(l, CELL_NAS);
+		cell_control_lost(l, CELL_UIM);
+		cell_control_lost(l, CELL_IMSA);
+	}
 	for (unsigned i = CELL_WMS; i < CELL_STATUS_COUNT; i++) {
 		cell_expire(l, i, l->waiting[i]);
 		if (l->status.source[i] != CELL_OFFLINE)

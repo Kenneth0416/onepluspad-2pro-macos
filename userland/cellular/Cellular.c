@@ -420,7 +420,7 @@ static int query(struct cell_link *link, enum cell_source i)
 	uint16_t other = i == CELL_IMSA ? link->waiting[CELL_IMS_REG] :
 			 i == CELL_IMS_REG ? link->waiting[CELL_IMSA] : 0;
 
-	struct cell_action *action = cell_action_for(link->control, i);
+	struct cell_action *action = cell_action_for(link->control, i == CELL_IMS_REG ? CELL_IMSA : i);
 	clear_source(link, i, CELL_PENDING);
 	do {
 		link->serial++;

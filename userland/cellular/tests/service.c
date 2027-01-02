@@ -77,6 +77,43 @@ static void answer(unsigned source, unsigned id, uint16_t tid)
 	assert(last.transaction == tid && last.event == CELL_REPLY);
 }
 
+static void subscriptions(void)
+{
+	const uint32_t server[] = { 91,92,0,0,93 };
+	const uint8_t tags[] = { 0x2e,3,0,0,0x22 };
+	const uint8_t tlvs[][8] = {
+		{ 1,4,0,1,0,0,0 }, { 0x13,1,0,1,0x19,1,0,1 }, {0}, {0}, { 0x10,1,0,1,0x11,1,0,1 }
+	};
+	assert(!qcom_qrtr_add_service(&peer, 0x0b, 1, server[0], NULL, NULL));
+	assert(!qcom_qrtr_add_service(&peer, 3, 2, server[1], NULL, NULL));
+	assert(!qcom_qrtr_add_service(&peer, 0x21, 5, server[4], NULL, NULL));
+	assert(!cell_events_request(&link, CELL_WMS, 1));
+	for (unsigned i = 0; i < CELL_SOURCES; i++) {
+		if (!server[i])
+			continue;
+		if (i == CELL_IMSA)
+			link.serial = link.waiting[CELL_IMS_REG] - 1;
+		uint16_t tx = cell_events_request(&link, i, 1);
+		assert(tx && tx != link.waiting[i] && service.control.events[i] == CELL_PENDING);
+		assert(i != CELL_IMSA || tx != link.waiting[CELL_IMS_REG]);
+		assert(wire[QCOM_QRTR_HEADER + 3] == tags[i]);
+		assert(!memcmp(wire + QCOM_QRTR_HEADER + 7, tlvs[i], i == CELL_UIM ? 7 : 8));
+		if (i == CELL_NAS) {
+			uint8_t signal[] = { 4,0,0,0x51,0,9,0, 0x14,6,0,0xb0,0xf9,0x98,0xff,10,0 };
+			assert(!qcom_qrtr_send_data(&peer, server[i], LOCAL, FIRST+i, signal, sizeof signal));
+			assert(service.control.signal.lte && service.control.events[i] == CELL_PENDING);
+		}
+		uint8_t reply[] = { 2,tx,tx >> 8,tags[i],0,i == CELL_UIM ? 14 : 7,0,
+				    2,4,0,0,0,0,0, 0x10,4,0,1,0,0,0 };
+		assert(!qcom_qrtr_send_data(&peer, server[i], LOCAL, FIRST+i, reply, i == CELL_UIM ? 21 : 14));
+		assert(service.control.events[i] == CELL_VALID);
+	}
+	assert(service.control.signal.lte);
+	assert(cell_events_request(&link, CELL_IMSA, 0));
+	cell_control_expire(&link, CELL_IMSA, cell_action_for(&service.control, CELL_IMSA)->tid);
+	assert(service.control.events[CELL_IMSA] == CELL_EXPIRED);
+}
+
 int main(void)
 {
 	const uint32_t ids[CELL_SOURCES] = { 1, 2, 3, 4, 5 };
@@ -89,6 +126,7 @@ int main(void)
 	assert(!qcom_qrtr_add_service(&peer, 5, 4, SMS, NULL, NULL));
 	assert(!qcom_qrtr_add_service(&peer, 9, 6, VOICE, NULL, NULL));
 	assert(!cell_service_watch(&service, CELL_WMS, CELL_WMS_REPORT, 1));
+	subscriptions();
 	/* Other clients already supplied an attached subscription. */
 	link.status.source[CELL_UIM] = link.status.source[CELL_NAS] = CELL_VALID;
 	link.status.sim = SIM_READY;
@@ -148,6 +186,7 @@ int main(void)
 	assert(last.event == CELL_UNCERTAIN && !service.voice.waiting);
 	assert(cell_service_send(&service, &to, text, 71, segments, 2, 1));
 	cell_service_pause(&service);
+	assert(service.control.events[CELL_NAS] == CELL_OFFLINE && service.control.events[CELL_IMSA] == CELL_OFFLINE);
 	assert(!service.voice.valid && !service.sms.parts && !memcmp(segments, empty, sizeof empty));
 	assert(!cell_service_calls(&service));
 	cell_service_resume(&service);
