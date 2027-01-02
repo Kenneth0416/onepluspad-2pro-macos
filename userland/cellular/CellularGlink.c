@@ -35,7 +35,7 @@ static int action_size(uint8_t id)
 /* The GLINK callback must finish and return the receive intent before
  * attempting transmission. Preserve one query per outstanding transaction
  * and one acknowledgement per flow (Linux qrtr_tx_resume resets the count). */
-static int enqueue(void *context, const uint8_t *frame, uint32_t n)
+static int queue_qrtr(void *context, const uint8_t *frame, uint32_t n)
 {
 	struct cell_mpss *m = context;
 	struct cell_mpss_frame *slot;
@@ -112,7 +112,7 @@ static void state(void *context, QcomGlinkChannel *channel, int up)
 	if (channel != m->channel)
 		return;
 	offline(m);
-	if (up && !cell_start(&m->link, enqueue, m, m->route.node, m->route.first_port, m->route.instances)) {
+	if (up && !cell_start(&m->link, queue_qrtr, m, m->route.node, m->route.first_port, m->route.instances)) {
 		m->link.serial = m->serial;
 		if (m->control)
 			cell_control_attach(&m->link, m->control);

@@ -60,6 +60,9 @@ kern_return_t sm8750_rpmh_proxy_arc(uint32_t voter, uint32_t addr, uint32_t leve
 #include "Sm8750Adsp.h"
 #include "AdspHealth.h"
 #include "ErhaiAdspBoard.h"
+#if defined(SM8750_MPSS_IPCC)
+#include "CellularMailbox.h"
+#endif
 }
 
 namespace {
@@ -293,7 +296,11 @@ void ipccPrimaryIrq(void *) {
         if (id == ipccId(kClientLpass, kSignalSmp2p)) bits |= kEvSmp2p;
         else if (id == ipccId(kClientLpass, kSignalGlinkQmp)) bits |= kEvGlink;
         else if (id == ipccId(kClientAop, kSignalGlinkQmp)) bits |= kEvAop;
+#if defined(SM8750_MPSS_IPCC)
+        else if (!cell_mailbox_irq(id)) wr(gIpcc, kIpccRecvDisable, id);
+#else
         else wr(gIpcc, kIpccRecvDisable, id); // mask unexpected firmware-enabled signal
+#endif
         wr(gIpcc, kIpccRecvClear, id);
     }
     if (bits) wake(bits);
@@ -315,6 +322,9 @@ uint32_t pollHardware() {
             if (id == ipccId(kClientLpass, kSignalSmp2p)) bits |= kEvSmp2p;
             else if (id == ipccId(kClientLpass, kSignalGlinkQmp)) bits |= kEvGlink;
             else if (id == ipccId(kClientAop, kSignalGlinkQmp)) bits |= kEvAop;
+#if defined(SM8750_MPSS_IPCC)
+            else (void)cell_mailbox_irq(id);
+#endif
         }
         if (glinkRxPending()) bits |= kEvGlink;
     }
@@ -865,6 +875,13 @@ bool enableDoorbells() {
     }
     for (unsigned i = 0; i < 3; ++i) wr(gIpcc, kIpccRecvEnable, enable[i]);
     gDoorbellsOn = true;
+#if defined(SM8750_MPSS_IPCC)
+    // Share the existing IPCC interrupt and SMEM mapping. Only a live
+    // MPSS client enables its GLINK signal. No second SPI attachment.
+    cell_mailbox_init(&gSmem,
+        [](uint32_t id, int enable) { wr(gIpcc, enable ? kIpccRecvEnable : kIpccRecvDisable, id); },
+        [](uint32_t id) { wr(gIpcc, kIpccSend, id); });
+#endif
     erhai_adsp_publish_irq(true, kIpccSpi);
     return true;
 }

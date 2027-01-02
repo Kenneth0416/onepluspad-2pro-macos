@@ -6,7 +6,7 @@ SOURCES := Cellular.c CellularControl.c CellularWda.c CellularMux.c CellularUpli
 UNITS := $(notdir $(SOURCES:.c=.o))
 SERVICE_SOURCES := CellularSms.c CellularWms.c CellularVoice.c CellularInbox.c CellularService.c CellularRuntime.c
 USER_SOURCES := $(SOURCES) $(SERVICE_SOURCES)
-BSD_SOURCES := CellularBSD.c CellularInterface.c CellularHost.c CellularController.c
+BSD_SOURCES := CellularBSD.c CellularInterface.c CellularHost.c CellularController.c CellularMailbox.c
 BSD_HEADERS := $(BSD_SOURCES:.c=.h) CellularIpa.h
 PROVIDER_SOURCES := $(USER_SOURCES) CellularIpa.c $(BSD_SOURCES)
 PROVIDER_UNITS := $(notdir $(PROVIDER_SOURCES:.c=.o))
