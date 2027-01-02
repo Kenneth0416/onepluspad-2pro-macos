@@ -326,3 +326,103 @@ size_t cell_sms_decode(const struct cell_sms_tpdu *in, size_t count,
 	}
 	return units;
 }
+
+/* ETSI TS 123 040 V18.0.0 §§9.2.3.11,13. Do not guess a correlation
+ * timestamp from a malformed semi-octet or an impossible calendar date. */
+static int report_time(const uint8_t *p, uint64_t *utc)
+{
+	static const uint8_t months[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+	unsigned d[7];
+	for (unsigned i = 0; i < 7; i++) {
+		unsigned value = i == 6 ? p[i] & 0xf7 : p[i];
+		if ((value & 15) > 9 || (value >> 4) > 9)
+			return 0;
+		d[i] = (value & 15) * 10 + (value >> 4);
+	}
+	unsigned leap = !(d[0] % 4);
+	if (!d[1] || d[1] > 12 || !d[2] || d[2] > (unsigned)months[d[1] - 1] + (leap && d[1] == 2) ||
+	    d[3] > 23 || d[4] > 59 || d[5] > 59)
+		return 0;
+	unsigned days = 365 * d[0] + (d[0] + 3) / 4 + d[2] - 1;
+	for (unsigned m = 1; m < d[1]; m++)
+		days += months[m - 1] + (leap && m == 2);
+	int zone = (p[6] & 8 ? -900 : 900) * (int)d[6];
+	*utc = 946684800LL + 86400LL * days + d[3] * 3600 + d[4] * 60 + d[5] - zone;
+	return 1;
+}
+
+/* §9.2.3.27. Check the optional field boundaries but never expose the
+ * optional user data. This client handles the ordinary PID and DCS set. */
+static int report_tail(const uint8_t *p, size_t n, int udhi)
+{
+	if (!n)
+		return !udhi;
+	unsigned pi = *p++, dcs = GSM;
+	n--;
+	if (pi & 0x78)
+		return 0;
+	if (pi & 0x80) {
+		unsigned more = 1;
+		while (more) {
+			if (!n || (*p & 0x7f))
+				return 0;
+			more = *p++ & 0x80;
+			n--;
+		}
+	}
+	if (pi & 1) {
+		if (!n || *p++)
+			return 0;
+		n--;
+	}
+	if (pi & 2) {
+		if (!n)
+			return 0;
+		dcs = *p++;
+		n--;
+		if (dcs != GSM && dcs != 4 && dcs != UCS2)
+			return 0;
+	}
+	if (!(pi & 4))
+		return !n && !udhi;
+	if (!n)
+		return 0;
+	unsigned units = *p++, bytes = dcs == GSM ? (units * 7 + 7) / 8 : units;
+	if (--n != bytes || (udhi && !bytes))
+		return 0;
+	unsigned h = udhi ? p[0] + 1u : 0;
+	if (h > bytes || (dcs == UCS2 && (bytes - h) % 2))
+		return 0;
+	for (unsigned i = 1; i < h;) {
+		if (h - i < 2 || p[i + 1] > h - i - 2)
+			return 0;
+		i += 2 + p[i + 1];
+	}
+	return 1;
+}
+
+/* §§9.2.2.3,9.2.3.6,14,15,26. A command enquiry can echo the same MR:
+ * TP-SRQ must be zero. Match only the numeric international form we emit. */
+int cell_sms_report(const struct cell_sms_tpdu *tpdu, struct cell_sms_report *out)
+{
+	if (!out)
+		return 0;
+	*out = (struct cell_sms_report){ 0 };
+	if (!tpdu || tpdu->length < 4 || tpdu->length > sizeof tpdu->data)
+		return 0;
+	const uint8_t *p = tpdu->data;
+	if ((p[0] & 0x23) != 2 || p[2] < 2 || p[2] > 15 || p[3] != 0x91)
+		return 0;
+	unsigned address = 2 + (p[2] + 1) / 2, start = 2 + address;
+	uint64_t submitted, discharged;
+	if (tpdu->length < start + 15 || !numeric_origin(p + 2) ||
+	    !report_time(p + start, &submitted) || !report_time(p + start + 7, &discharged) ||
+	    discharged < submitted || !report_tail(p + start + 15, tpdu->length - start - 15, p[0] & UDHI))
+		return 0;
+	out->submitted = submitted;
+	out->discharged = discharged;
+	out->mr = p[1];
+	out->status = p[start + 14];
+	__builtin_memcpy(out->recipient, p + 2, address);
+	return 1;
+}

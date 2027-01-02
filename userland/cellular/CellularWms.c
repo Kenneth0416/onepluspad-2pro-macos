@@ -53,8 +53,51 @@ static void clear(void *data, size_t size)
 		*p++ = 0;
 }
 
+/* The provider owns time and memory. A clock reversal invalidates all
+ * associations. Expiry is anchored at the job, never at its last report. */
+size_t cell_wms_expire_reports(struct cell_wms *w)
+{
+	struct cell_delivery_tracker *t = w ? w->tracker : NULL;
+	if (!t)
+		return 0;
+	uint64_t now = t->now(t->context);
+	size_t count = 0;
+	for (size_t i = 0; i < t->capacity; i++) {
+		struct cell_delivery_entry *e = t->entries + i;
+		if (e->job && (now < t->last || now - e->start >= t->lifetime)) {
+			clear(e, sizeof *e);
+			count++;
+		}
+	}
+	t->last = now < t->last ? UINT64_MAX : now;
+	return count;
+}
+
+static struct cell_delivery_entry *current_part(struct cell_wms *w)
+{
+	if (!w->job)
+		return NULL;
+	cell_wms_expire_reports(w);
+	struct cell_delivery_tracker *t = w->tracker;
+	for (size_t i = 0; i < t->capacity; i++) {
+		struct cell_delivery_entry *e = t->entries + i;
+		if (e->job == w->job && e->sequence == w->accepted + 1)
+			return e;
+	}
+	return NULL;
+}
+
 static void end_send(struct cell_wms *w)
 {
+	if (w->job) {
+		struct cell_delivery_tracker *t = w->tracker;
+		for (size_t i = 0; i < t->capacity; i++) {
+			struct cell_delivery_entry *e = t->entries + i;
+			if (e->job == w->job && !e->accepted)
+				e->state = CELL_DELIVERY_UNCONFIRMED;
+		}
+		w->job = 0;
+	}
 	if (w->parts) {
 		clear(w->parts, w->count * sizeof *w->parts);
 		w->parts = NULL;
@@ -74,6 +117,12 @@ void cell_wms_reset(struct cell_wms *w)
 	if (!w)
 		return;
 	end_send(w);
+	if (w->tracker) {
+		struct cell_delivery_tracker *t = w->tracker;
+		clear(t->entries, t->capacity * sizeof *t->entries);
+		t->owner = NULL;
+		t->last = 0;
+	}
 	invalidate_receipt(w);
 	*w = (struct cell_wms){ .receipt = w->receipt };
 }
@@ -93,6 +142,59 @@ size_t cell_wms_begin(struct cell_wms *w, const struct cell_status *status,
 	w->has_message_id = 0;
 	w->error = w->message_id = 0;
 	return n;
+}
+
+int cell_wms_request_reports(struct cell_wms *w, struct cell_delivery_tracker *t, uint64_t job)
+{
+	if (!w || !w->parts || w->waiting || w->accepted || w->job)
+		return 0;
+	if (!job || !t || !t->now || !t->lifetime || !t->entries || t->capacity < w->count ||
+	    t->capacity > SIZE_MAX / sizeof *t->entries || (t->owner && t->owner != w) ||
+	    (w->tracker && w->tracker != t) || (t->owner && !w->tracker))
+		goto cancel;
+	if (!t->owner) {
+		clear(t->entries, t->capacity * sizeof *t->entries);
+		t->owner = w;
+		w->tracker = t;
+	}
+	cell_wms_expire_reports(w);
+	if (!t->last || t->last == UINT64_MAX)
+		goto cancel;
+
+	const uint8_t *p = w->parts[0].data;
+	uint8_t address[10] = { 0 };
+	if (p[2] < 2 || p[2] > 15 || p[3] != 0x91)
+		goto cancel;
+	__builtin_memcpy(address, p + 2, 2 + (p[2] + 1) / 2);
+	size_t free_slots = 0;
+	for (size_t i = 0; i < t->capacity; i++) {
+		struct cell_delivery_entry *e = t->entries + i;
+		if (!e->job)
+			free_slots++;
+		else if (e->job == job || ((uint8_t)(e->mr - p[1]) < w->count &&
+			 !__builtin_memcmp(e->recipient, address, sizeof address)))
+			goto cancel;
+	}
+	if (free_slots < w->count)
+		goto cancel;
+	/* TS 23.040 §§9.2.3.5,6,24.1. Reserve each segment's MR including
+	 * 255 -> 0 wrap. No reuse for this address while a report may arrive. */
+	size_t next = 0;
+	for (size_t i = 0; next < w->count; i++) {
+		struct cell_delivery_entry *e = t->entries + i;
+		if (e->job)
+			continue;
+		*e = (struct cell_delivery_entry){ .job = job, .start = t->last,
+			.sequence = next + 1, .count = w->count, .mr = (uint8_t)(p[1] + next),
+			.state = CELL_DELIVERY_PENDING };
+		__builtin_memcpy(e->recipient, address, sizeof address);
+		next++;
+	}
+	w->job = job;
+	return 1;
+cancel:
+	end_send(w);
+	return 0;
 }
 
 static int available(const struct cell_wms *w, uint16_t tx, struct cell_wms_request *out)
@@ -130,6 +232,15 @@ int cell_wms_next(struct cell_wms *w, const struct cell_status *status,
 	put16(out->body + 4, (uint16_t)(1 + p->length));
 	out->body[6] = 0;
 	__builtin_memcpy(out->body + 7, p->data, p->length);
+	if (w->job) {
+		struct cell_delivery_entry *e = current_part(w);
+		out->body[7] |= 0x20; /* TP-SRR */
+		if (e) {
+			size_t address = 2 + (e->recipient[0] + 1) / 2;
+			if (e->mr == p->data[1] && !__builtin_memcmp(e->recipient, p->data + 2, address))
+				e->sent = w->tracker->last;
+		}
+	}
 	out->length = 7 + p->length;
 	clear(p, sizeof *p);
 	return 1;
@@ -193,6 +304,27 @@ enum cell_wms_result cell_wms_reply(struct cell_wms *w, uint16_t tx, uint16_t me
 			w->message_id = get16(f[1].data);
 			w->has_message_id = 1;
 		}
+		/* ModemManager 2c0ecd73 mm-sms-qmi.c:366-368 uses Message ID
+		 * as the reference. Do not assume a missing or truncated ID. */
+		struct cell_delivery_entry *e = current_part(w);
+		if (e) {
+			if (e->sent && e->state == CELL_DELIVERY_PENDING &&
+			    w->has_message_id && w->message_id == e->mr)
+				e->accepted = w->tracker->last;
+			else {
+				e->state = CELL_DELIVERY_UNCONFIRMED;
+				/* A rewritten reference may alias another segment. */
+				for (size_t i = 0; i < w->tracker->capacity; i++) {
+					struct cell_delivery_entry *other = w->tracker->entries + i;
+					if (other->job && w->has_message_id && other->mr == w->message_id &&
+					    !__builtin_memcmp(other->recipient, e->recipient, sizeof e->recipient) &&
+					    (other->state == CELL_DELIVERY_PENDING || other->state == CELL_DELIVERY_RETRYING)) {
+						other->accepted = 0;
+						other->state = CELL_DELIVERY_UNCONFIRMED;
+					}
+				}
+			}
+		}
 		if (++w->accepted < w->count)
 			return CELL_WMS_MORE;
 	} else if (message == CELL_WMS_ACK && f[0x10].data) {
@@ -242,7 +374,12 @@ enum cell_wms_kind cell_wms_event(uint16_t message, const uint8_t *body, size_t 
 		return CELL_WMS_NONE;
 	__builtin_memcpy(event->part.data, p + 8, n);
 	event->part.length = n;
-	if (!cell_sms_part(&event->part, &event->count, &event->sequence)) {
+	if (cell_sms_part(&event->part, &event->count, &event->sequence))
+		event->kind = CELL_WMS_DELIVER;
+	else if (cell_sms_report(&event->part, &event->report)) {
+		event->kind = CELL_WMS_RECEIPT;
+		clear(&event->part, sizeof event->part);
+	} else {
 		clear(event, sizeof *event);
 		return CELL_WMS_NONE;
 	}
@@ -252,7 +389,7 @@ enum cell_wms_kind cell_wms_event(uint16_t message, const uint8_t *body, size_t 
 		event->has_ims = 1;
 		event->ims = f[0x16].data[0];
 	}
-	return event->kind = CELL_WMS_DELIVER;
+	return event->kind;
 }
 
 enum cell_wms_kind cell_wms_receive(struct cell_wms *w, uint16_t message,
@@ -263,8 +400,9 @@ enum cell_wms_kind cell_wms_receive(struct cell_wms *w, uint16_t message,
 	if (message == CELL_WMS_REPORT)
 		invalidate_receipt(w);
 	enum cell_wms_kind kind = cell_wms_event(message, body, length, event);
-	if (kind == CELL_WMS_DELIVER && event->ack_required && w->receipt != UINT64_MAX) {
-		w->ack_pending = 1;
+	if ((kind == CELL_WMS_RECEIPT || (kind == CELL_WMS_DELIVER && event->ack_required)) &&
+	    w->receipt != UINT64_MAX) {
+		w->ack_pending = event->ack_required;
 		w->ack_id = event->transaction_id;
 		w->ack_has_ims = event->has_ims;
 		w->ack_ims = event->ims;
@@ -277,7 +415,8 @@ enum cell_wms_kind cell_wms_receive(struct cell_wms *w, uint16_t message,
 int wms_take(struct cell_wms *w, const struct cell_wms_event *event, struct cell_wms_receipt *out)
 {
 	if (!w || !event || !w->ack_pending || event->owner != w || event->receipt != w->receipt ||
-	    event->kind != CELL_WMS_DELIVER || !event->ack_required || event->transaction_id != w->ack_id)
+	    (event->kind != CELL_WMS_DELIVER && event->kind != CELL_WMS_RECEIPT) ||
+	    !event->ack_required || event->transaction_id != w->ack_id)
 		return 0;
 	if (out)
 		*out = (struct cell_wms_receipt){ w, w->ack_id, w->ack_has_ims, w->ack_ims };
@@ -316,4 +455,82 @@ int cell_wms_ack(struct cell_wms *w, const struct cell_wms_event *event, int acc
 		return wms_take(w, event, NULL);
 	return available(w, tx, out) && !w->parts && wms_take(w, event, &ack) &&
 	       wms_ack_next(w, &ack, tx, out);
+}
+
+/* TS 23.040 §9.2.3.15: only zero confirms receipt by the SME. The
+ * forwarded-but-unconfirmed and replaced cases are both terminal. */
+static enum cell_delivery_state delivery_state(uint8_t st)
+{
+	if (!st)
+		return CELL_DELIVERY_RECEIVED;
+	if (st == 1 || st == 2 || (st >= 0x10 && st < 0x20))
+		return CELL_DELIVERY_UNCONFIRMED;
+	if ((st >= 0x20 && st <= 0x25) || (st >= 0x30 && st < 0x40))
+		return CELL_DELIVERY_RETRYING;
+	return CELL_DELIVERY_FAILED;
+}
+
+static enum cell_delivery_state overall(const struct cell_delivery_tracker *t, uint64_t job, unsigned count)
+{
+	unsigned parts = 0, retrying = 0, pending = 0, uncertain = 0;
+	for (size_t i = 0; i < t->capacity; i++) {
+		const struct cell_delivery_entry *e = t->entries + i;
+		if (e->job != job)
+			continue;
+		parts++;
+		if (e->state == CELL_DELIVERY_FAILED)
+			return CELL_DELIVERY_FAILED;
+		uncertain |= e->state == CELL_DELIVERY_UNCONFIRMED;
+		retrying |= e->state == CELL_DELIVERY_RETRYING;
+		pending |= e->state != CELL_DELIVERY_RECEIVED;
+	}
+	if (parts != count)
+		return CELL_DELIVERY_UNKNOWN;
+	if (uncertain)
+		return CELL_DELIVERY_UNCONFIRMED;
+	if (retrying)
+		return CELL_DELIVERY_RETRYING;
+	return pending ? CELL_DELIVERY_PENDING : CELL_DELIVERY_RECEIVED;
+}
+
+int cell_wms_match(struct cell_wms *w, const struct cell_wms_event *event,
+		   struct cell_delivery_result *result)
+{
+	if (!result)
+		return 0;
+	*result = (struct cell_delivery_result){ 0 };
+	if (!w || !w->tracker || !event || event->kind != CELL_WMS_RECEIPT || event->owner != w ||
+	    !event->receipt || event->receipt != w->receipt || event->transaction_id != w->ack_id)
+		return 0;
+	cell_wms_expire_reports(w);
+	const struct cell_sms_report *r = &event->report;
+	struct cell_delivery_tracker *t = w->tracker;
+	struct cell_delivery_entry *e = NULL;
+	for (size_t i = 0; i < t->capacity; i++) {
+		struct cell_delivery_entry *item = t->entries + i;
+		if (item->job && item->mr == r->mr &&
+		    !__builtin_memcmp(item->recipient, r->recipient, sizeof r->recipient)) {
+			if (e)
+				return 0;
+			e = item;
+		}
+	}
+	/* No TP-SCTS is exposed by Raw Send. Bound it by the two local
+	 * observations and require the same value on all subsequent updates. */
+	if (!e || !e->accepted || r->submitted < e->sent || r->submitted > e->accepted ||
+	    r->discharged > t->last || r->discharged < e->discharged ||
+	    (e->submitted && e->submitted != r->submitted))
+		return 0;
+	int duplicate = e->discharged == r->discharged && e->status == r->status;
+	if (!duplicate && e->submitted && e->state != CELL_DELIVERY_RETRYING)
+		return 0;
+	e->submitted = r->submitted;
+	e->discharged = r->discharged;
+	e->status = r->status;
+	e->state = delivery_state(r->status);
+	*result = (struct cell_delivery_result){
+		.job = e->job, .sequence = e->sequence, .count = e->count, .status = e->status,
+		.part = e->state, .overall = overall(t, e->job, e->count), .duplicate = duplicate
+	};
+	return 1;
 }

@@ -46,7 +46,13 @@ static int accept(void *owner, const struct cell_wms_event *event)
 static uint64_t now(void *owner)
 {
 	(void)owner;
-	return 5;
+	return 1735689600ULL;
+}
+
+static int delivery(void *owner, const struct cell_delivery_result *r)
+{
+	assert(owner == &service && r->job == 87 && r->overall == CELL_DELIVERY_RECEIVED);
+	return 1;
 }
 
 static int message(void *owner, const struct cell_wms_event *e, const uint16_t *text, size_t units)
@@ -67,7 +73,7 @@ static void answer(unsigned source, unsigned id, uint16_t tid)
 int main(void)
 {
 	const uint32_t ids[CELL_SOURCES] = { 1, 2, 3, 4, 5 };
-	struct cell_consumer c = { &service, ack, 2, change, accept };
+	struct cell_consumer c = { &service, ack, 2, change, accept, delivery };
 	assert(!cell_start(&link, output, NULL, LOCAL, FIRST, ids));
 	assert(!cell_watch_voice(&link, 6));
 	assert(!cell_service_open(&service, &link, NULL, &c));
@@ -111,6 +117,19 @@ int main(void)
 	answer(CELL_WMS, 0x20, service.sms.waiting);
 	assert(last.sms == CELL_WMS_ACCEPTED && service.sms.accepted == 2 && !service.sms.parts);
 	assert(!memcmp(segments, empty, sizeof empty));
+	struct cell_delivery_entry entry;
+	struct cell_delivery_tracker t = { .entries = &entry, .capacity = 1, .lifetime = 60, .now = now };
+	uint16_t tracked = cell_service_send_tracked(&service, &to, text, 1, segments, 2, 1, &t, 87);
+	assert(tracked && (wire[QCOM_QRTR_HEADER + QCOM_QMI_HEADER + 7] & 0x20));
+	uint8_t accepted[] = { 2,tracked,tracked >> 8,0x20,0,12,0,2,4,0,0,0,0,0,1,2,0,1,0 };
+	uint8_t report[] = { 4,0,0,1,0,36,0,0x11,33,0,0,4,3,2,1,6,25,0,
+		6,1,11,0x91,0x21,0x20,0x55,0x05,0x21,0xf3,
+		0x52,0x10,0x10,0,0,0,0,0x52,0x10,0x10,0,0,0,0,0 };
+	assert(!qcom_qrtr_send_data(&peer, SMS, LOCAL, FIRST + CELL_WMS, accepted, sizeof accepted));
+	assert(!qcom_qrtr_send_data(&peer, SMS, LOCAL, FIRST + CELL_WMS, report, sizeof report));
+	assert(entry.state == CELL_DELIVERY_RECEIVED && service.count == 1);
+	assert(cell_service_pump(&service) == 1);
+	answer(CELL_WMS, CELL_WMS_ACK, service.sms.waiting);
 	uint8_t call[] = { 4,0,0,0x2e,0,11,0, 1,8,0,1, 7,2,2,2,4,0,0 };
 	assert(!qcom_qrtr_send_data(&peer, VOICE, LOCAL, FIRST + CELL_VOICE, call, sizeof call));
 	assert(service.voice.valid && service.voice.count == 1);

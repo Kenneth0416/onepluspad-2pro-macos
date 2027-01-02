@@ -23,6 +23,15 @@ struct cell_sms_target {
 	uint8_t first_mr, concat_ref; /* assigned by the caller */
 };
 
+/* TS 23.040 SMS-STATUS-REPORT for an ordinary SUBMIT. Timestamps are
+ * UTC Unix seconds, resolving two-digit years to 2000 through 2099.
+ * recipient contains the complete counted international address field. */
+struct cell_sms_report {
+	uint64_t submitted, discharged;
+	uint8_t recipient[10], mr, status;
+};
+int cell_sms_report(const struct cell_sms_tpdu *tpdu, struct cell_sms_report *out);
+
 /* Snapshot only. No packet-data connection required or delivery implied. */
 int cell_sms_ready(const struct cell_status *status);
 

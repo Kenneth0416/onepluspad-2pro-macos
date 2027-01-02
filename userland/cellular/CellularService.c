@@ -30,7 +30,11 @@ static void receive_sms(struct cell_service *s, const QcomQmiMessage *m)
 		int room = s->count < s->consumer.capacity;
 		int accepted = 0;
 		if (!e.ack_required || room) {
-			if (s->inbox.config.session && e.kind == CELL_WMS_DELIVER)
+			if (e.kind == CELL_WMS_RECEIPT) {
+				struct cell_delivery_result result;
+				if (s->consumer.delivery && cell_wms_match(&s->sms, &e, &result))
+					accepted = s->consumer.delivery(s->consumer.owner, &result);
+			} else if (s->inbox.config.session && e.kind == CELL_WMS_DELIVER)
 				accepted = cell_inbox_incoming(&s->inbox, &e);
 			else if (s->consumer.incoming)
 				accepted = s->consumer.incoming(s->consumer.owner, &e);
@@ -187,6 +191,8 @@ int cell_service_pump(struct cell_service *s)
 {
 	if (!s || !s->link)
 		return -1;
+	if (s->sms.tracker)
+		(void)cell_wms_expire_reports(&s->sms);
 	if (s->inbox.config.session)
 		(void)cell_inbox_expire(&s->inbox);
 	if (!ready(s) || s->sms.waiting)
@@ -217,7 +223,7 @@ uint16_t cell_service_watch(struct cell_service *s, enum cell_source source, uin
 	}
 	struct cell_wms_request r;
 	if (source != CELL_WMS || (message == CELL_WMS_REPORT && enable &&
-			   !s->consumer.incoming && !s->inbox.config.session) ||
+			   !s->consumer.incoming && !s->consumer.delivery && !s->inbox.config.session) ||
 	    !cell_wms_watch(&s->sms, cell_control_next(s->link, source), message, enable, &r))
 		return 0;
 	if (message == CELL_WMS_REPORT) {
@@ -235,8 +241,17 @@ uint16_t cell_service_send(struct cell_service *s, const struct cell_sms_target 
 			   const uint16_t *text, size_t units, struct cell_sms_tpdu *storage,
 			   size_t slots, int confirmed)
 {
-	if (!ready(s) || s->count || !s->link->remote[CELL_WMS] ||
-	    !cell_wms_begin(&s->sms, &s->link->status, target, text, units, storage, slots, confirmed))
+	return cell_service_send_tracked(s, target, text, units, storage, slots, confirmed, NULL, 0);
+}
+
+uint16_t cell_service_send_tracked(struct cell_service *s, const struct cell_sms_target *target,
+				   const uint16_t *text, size_t units, struct cell_sms_tpdu *storage,
+				   size_t slots, int confirmed, struct cell_delivery_tracker *tracker, uint64_t job)
+{
+	if (!ready(s) || s->count || !s->link->remote[CELL_WMS] || !!tracker != !!job ||
+	    (tracker && (!s->listening || !s->consumer.delivery)) ||
+	    !cell_wms_begin(&s->sms, &s->link->status, target, text, units, storage, slots, confirmed) ||
+	    (tracker && !cell_wms_request_reports(&s->sms, tracker, job)))
 		return 0;
 	return next_segment(s);
 }

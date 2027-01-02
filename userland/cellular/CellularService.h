@@ -29,6 +29,7 @@ struct cell_consumer {
 	size_t capacity;
 	void (*changed)(void *owner, const struct cell_completion *result);
 	int (*incoming)(void *owner, const struct cell_wms_event *event);
+	int (*delivery)(void *owner, const struct cell_delivery_result *result);
 };
 struct cell_service {
 	struct cell_link *link;
@@ -61,6 +62,11 @@ uint16_t cell_service_watch(struct cell_service *s, enum cell_source source, uin
 uint16_t cell_service_send(struct cell_service *s, const struct cell_sms_target *target,
 			   const uint16_t *text, size_t units, struct cell_sms_tpdu *storage,
 			   size_t slots, int confirmed);
+/* Requires an active REPORT subscription. Keep the tracker bound to this
+ * consumer until service reset. Pass a fresh job ID for each message. */
+uint16_t cell_service_send_tracked(struct cell_service *s, const struct cell_sms_target *target,
+				   const uint16_t *text, size_t units, struct cell_sms_tpdu *storage,
+				   size_t slots, int confirmed, struct cell_delivery_tracker *tracker, uint64_t job);
 uint16_t cell_service_calls(struct cell_service *s);
 uint16_t cell_service_dial(struct cell_service *s, const char *number, size_t length, int confirmed);
 uint16_t cell_service_action(struct cell_service *s, uint64_t revision, uint8_t id,

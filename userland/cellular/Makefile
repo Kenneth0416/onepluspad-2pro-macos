@@ -93,6 +93,8 @@ test:
 	"$(OUT)/tests/service"
 	$(CC) $(HOST_FLAGS) CellularInbox.c CellularSms.c CellularWms.c tests/inbox.c -o "$(OUT)/tests/inbox"
 	"$(OUT)/tests/inbox"
+	$(CC) $(HOST_FLAGS) CellularSms.c CellularWms.c tests/receipts.c -o "$(OUT)/tests/receipts"
+	"$(OUT)/tests/receipts"
 	$(CC) $(HOST_FLAGS) $(SOURCES) tests/glink.c -o "$(OUT)/tests/glink"
 	"$(OUT)/tests/glink"
 	$(CC) $(HOST_FLAGS) $(SOURCES) tests/wds.c -o "$(OUT)/tests/wds"
