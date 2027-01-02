@@ -10,7 +10,7 @@ extern "C" {
 #endif
 
 enum {
-	CELL_WMS_REPORT = 0x0001, CELL_WMS_SEND = 0x0020, CELL_WMS_ACK = 0x0037,
+	CELL_WMS_REPORT = 0x0001, CELL_WMS_SEND = 0x0020, CELL_WMS_READ = 0x0022, CELL_WMS_ACK = 0x0037,
 	CELL_WMS_REGISTER = 0x0047, CELL_WMS_TRANSPORT = 0x004b
 };
 
@@ -102,6 +102,7 @@ struct cell_wms_event {
 	uint32_t transaction_id;
 	const struct cell_wms *owner;
 	uint64_t receipt;
+	uint64_t notice; /* Optional single-use service token, never a storage index. */
 };
 
 /* Authorized provider indications only. A stored notification carries no

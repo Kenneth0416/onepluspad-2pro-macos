@@ -246,6 +246,75 @@ int cell_wms_next(struct cell_wms *w, const struct cell_status *status,
 	return 1;
 }
 
+/* libqmi 1cad4859 qmi-service-wms.json:50-116,276-320. A notification
+ * and a Raw Read use different TLVs. Never infer the RAT for a stored SMS. */
+int wms_location(const uint8_t *body, size_t length, struct cell_wms_notice *notice)
+{
+	struct fields fields = { 0 };
+	const struct field *f = fields.tag;
+	if (!notice || !parse(body, length, &fields) || f[2].data || f[0x11].data ||
+	    f[0x10].length != 5 || f[0x10].data[0] > 1 ||
+	    f[0x12].length != 1 || f[0x12].data[0] != WCDMA ||
+	    (f[0x16].data && (f[0x16].length != 1 || f[0x16].data[0] > 1)))
+		return 0;
+	const uint8_t *p = f[0x10].data;
+	*notice = (struct cell_wms_notice){
+		.storage = p[0], .index = get16(p + 1) | (uint32_t)get16(p + 3) << 16,
+		.has_ims = !!f[0x16].data, .ims = f[0x16].data ? f[0x16].data[0] : 0
+	};
+	return notice->index != UINT32_MAX;
+}
+
+int wms_read(struct cell_wms *w, const struct cell_wms_notice *n, uint16_t tx,
+	     struct cell_wms_request *out)
+{
+	if (!available(w, tx, out) || !n || !n->token || n->storage > 1 || w->parts)
+		return 0;
+	prepare(w, tx, CELL_WMS_READ, out);
+	uint8_t *b = out->body;
+	b[0] = 1;
+	b[1] = 5;
+	b[3] = n->storage;
+	put16(b + 4, (uint16_t)n->index);
+	put16(b + 6, (uint16_t)(n->index >> 16));
+	b[8] = 0x10;
+	b[9] = 1;
+	b[11] = WCDMA;
+	out->length = 12;
+	if (n->has_ims) {
+		b[12] = 0x11;
+		b[13] = 1;
+		b[15] = n->ims;
+		out->length += 4;
+	}
+	return 1;
+}
+
+static int read_result(const struct field *f, struct cell_wms_event *e)
+{
+	if (!e || f[1].length < 6)
+		return 0;
+	/* Only MT_NOT_READ. Raw Read includes an SMSC unlike Transfer Route.
+	 * Skip it without exposing or retaining it. Reject submit, report and
+	 * broadcast formats even if a modem recycled the slot. */
+	const uint8_t *p = f[1].data;
+	size_t n = get16(p + 2);
+	if (p[0] != 1 || p[1] != GSM_POINT_TO_POINT || n != f[1].length - 4u ||
+	    p[4] > 12 || p[4] == 1 || (p[4] && !(p[5] & 0x80)) || n <= p[4] + 1u)
+		return 0;
+	n -= 1u + p[4];
+	if (n > sizeof e->part.data)
+		return 0;
+	*e = (struct cell_wms_event){ .kind = CELL_WMS_DELIVER };
+	__builtin_memcpy(e->part.data, p + 5 + p[4], n);
+	e->part.length = n;
+	if (!cell_sms_part(&e->part, &e->count, &e->sequence)) {
+		clear(e, sizeof *e);
+		return 0;
+	}
+	return 1;
+}
+
 int cell_wms_watch(struct cell_wms *w, uint16_t tx, uint16_t message, int enable,
 		   struct cell_wms_request *out)
 {
@@ -275,6 +344,12 @@ enum cell_wms_result cell_wms_expire(struct cell_wms *w, uint16_t tx)
 
 enum cell_wms_result cell_wms_reply(struct cell_wms *w, uint16_t tx, uint16_t message,
 				    const uint8_t *body, size_t length)
+{
+	return wms_complete(w, tx, message, body, length, NULL);
+}
+
+enum cell_wms_result wms_complete(struct cell_wms *w, uint16_t tx, uint16_t message,
+				   const uint8_t *body, size_t length, struct cell_wms_event *event)
 {
 	struct fields fields = { 0 };
 	const struct field *f = fields.tag;
@@ -327,6 +402,9 @@ enum cell_wms_result cell_wms_reply(struct cell_wms *w, uint16_t tx, uint16_t me
 		}
 		if (++w->accepted < w->count)
 			return CELL_WMS_MORE;
+	} else if (message == CELL_WMS_READ) {
+		if (!read_result(f, event))
+			goto done;
 	} else if (message == CELL_WMS_ACK && f[0x10].data) {
 		goto done;
 	}

@@ -11,6 +11,7 @@ static struct cell_wms_receipt ack[2];
 static QcomQrtr peer;
 static uint8_t wire[512];
 static uint32_t bytes, received;
+static uint64_t ticket, seconds = 1735689600ULL;
 enum { LOCAL = 7, PEER = 9, FIRST = 60, SMS = 81, VOICE = 82 };
 
 static int output(void *ctx, const uint8_t *frame, uint32_t n)
@@ -36,7 +37,13 @@ static void change(void *owner, const struct cell_completion *result)
 
 static int accept(void *owner, const struct cell_wms_event *event)
 {
+	if (event->kind == CELL_WMS_STORED) {
+		ticket = event->notice;
+		return 0;
+	}
 	assert(owner == &service && event->kind == CELL_WMS_DELIVER);
+	if (event->notice)
+		assert(event->notice == ticket && !event->ack_required && event->has_ims && event->ims);
 	uint16_t text;
 	assert(cell_sms_decode(&event->part, 1, &text, 1) == 1 && text == 0x6c34);
 	received++;
@@ -46,7 +53,7 @@ static int accept(void *owner, const struct cell_wms_event *event)
 static uint64_t now(void *owner)
 {
 	(void)owner;
-	return 1735689600ULL;
+	return seconds;
 }
 
 static int delivery(void *owner, const struct cell_delivery_result *r)
@@ -151,9 +158,44 @@ int main(void)
 		.text = decoded, .units = 80, .lifetime = 60, .now = now, .accept = message, .context = &service
 	};
 	assert(!cell_service_inbox(&service, &config));
+	assert(!cell_service_storage(&service, now, 10));
 	answer(CELL_WMS, 1, cell_service_watch(&service, CELL_WMS, 1, 1));
 	assert(!qcom_qrtr_send_data(&peer, SMS, LOCAL, FIRST + CELL_WMS, mt, sizeof mt));
 	assert(received == 4 && service.count == 1);
+	/* Stored indications are opt-in, single-use and never trigger an
+	 * automatic read, including when the transfer ACK queue drains. */
+	uint8_t stored[] = { 4,0,0,1,0,16,0, 0x10,5,0,1,4,3,2,1, 0x12,1,0,1, 0x16,1,0,1 };
+	assert(!qcom_qrtr_send_data(&peer, SMS, LOCAL, FIRST + CELL_WMS, stored, sizeof stored));
+	assert(ticket && !cell_service_read_notice(&service, ticket, 1));
+	assert(cell_service_pump(&service) == 1);
+	answer(CELL_WMS, CELL_WMS_ACK, service.sms.waiting);
+	assert(!cell_service_pump(&service) && !cell_service_read_notice(&service, ticket, 0));
+	uint64_t replaced = ticket;
+	assert(!qcom_qrtr_send_data(&peer, SMS, LOCAL, FIRST + CELL_WMS, stored, sizeof stored));
+	assert(ticket > replaced && !cell_service_read_notice(&service, replaced, 1));
+	uint16_t tx = cell_service_read_notice(&service, ticket, 1);
+	const uint8_t request[] = { 1,5,0,1,4,3,2,1, 0x10,1,0,1, 0x11,1,0,1 };
+	assert(tx && wire[QCOM_QRTR_HEADER + 3] == CELL_WMS_READ);
+	assert(!memcmp(wire + QCOM_QRTR_HEADER + 7, request, sizeof request));
+	/* Raw Read includes the zero-length SMSC octet before the TPDU. */
+	uint8_t raw[43] = { 2,tx,tx >> 8,0x22,0,36,0, 2,4,0,0,0,0,0, 1,26,0,1,6,22,0,0 };
+	memcpy(raw + 22, mt + 18, 21);
+	raw[22 + 16] = 0x10; /* Distinct from the transfer already in the inbox. */
+	assert(!qcom_qrtr_send_data(&peer, SMS, LOCAL, FIRST + CELL_WMS, raw, sizeof raw));
+	assert(last.sms == CELL_WMS_ACCEPTED);
+	assert(received == 5 && !service.count);
+	assert(!cell_service_read_notice(&service, ticket, 1));
+	assert(!qcom_qrtr_send_data(&peer, SMS, LOCAL, FIRST + CELL_WMS, stored, sizeof stored));
+	seconds += 10;
+	assert(!cell_service_read_notice(&service, ticket, 1));
+	assert(!qcom_qrtr_send_data(&peer, SMS, LOCAL, FIRST + CELL_WMS, stored, sizeof stored));
+	tx = cell_service_read_notice(&service, ticket, 1);
+	assert(tx);
+	raw[1] = tx;
+	raw[2] = tx >> 8;
+	raw[17] = 2; /* mobile originated */
+	assert(!qcom_qrtr_send_data(&peer, SMS, LOCAL, FIRST + CELL_WMS, raw, sizeof raw));
+	assert(last.sms == CELL_WMS_INVALID && received == 5 && !service.count);
 	assert(cell_service_calls(&service));
 	cell_service_close(&service);
 	assert(!link.control && !service.link && !memcmp(segments, empty, sizeof empty));

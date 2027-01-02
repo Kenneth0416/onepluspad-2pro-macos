@@ -187,10 +187,12 @@ void cell_runtime_close(struct cell_runtime *r, uint64_t generation)
 		last = r->edge.client.link.map.generation;
 	if (last < r->edge.client.map_generation)
 		last = r->edge.client.map_generation;
+	uint64_t sequence = r->service.notice_sequence;
 	cell_service_close(&r->service);
 	cell_uplink_close(&r->data);
 	cell_mpss_edge_close(&r->edge, generation);
 	__builtin_memset(r, 0, sizeof *r);
 	r->edge.generation = generation;
 	r->edge.client.map_generation = last;
+	r->service.notice_sequence = sequence;
 }

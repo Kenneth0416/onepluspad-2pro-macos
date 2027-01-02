@@ -20,6 +20,81 @@ static void clear_receipts(struct cell_service *s)
 	s->head = s->count = 0;
 }
 
+static int fresh(const struct cell_wms_notice *n, uint64_t now, uint64_t lifetime)
+{
+	return n->token && now >= n->time && now - n->time < lifetime;
+}
+
+static void reap(struct cell_service *s)
+{
+	struct cell_stored_state *q = &s->stored;
+	if (!q->now)
+		return;
+	uint64_t now = q->now(s->consumer.owner);
+	if (now < q->last) {
+		wipe(q, sizeof *q);
+		return;
+	}
+	q->last = now;
+	for (unsigned i = 0; i < CELL_STORED_SLOTS; i++)
+		if (q->queue[i].token && !fresh(&q->queue[i], now, q->lifetime))
+			wipe(q->queue + i, sizeof q->queue[i]);
+	if (q->reading.token && !fresh(&q->reading, now, q->lifetime))
+		wipe(&q->reading, sizeof q->reading);
+}
+
+static uint64_t remember(struct cell_service *s, const QcomQmiMessage *m)
+{
+	struct cell_stored_state *q = &s->stored;
+	struct cell_wms_notice n;
+	reap(s);
+	if (!q->now || !wms_location(m->tlvs, m->length, &n))
+		return 0;
+	struct cell_wms_notice *slot = NULL;
+	for (unsigned i = 0; i < CELL_STORED_SLOTS; i++) {
+		struct cell_wms_notice *prev = q->queue + i;
+		if (prev->token && prev->storage == n.storage && prev->index == n.index)
+			wipe(prev, sizeof *prev);
+		if (!slot && !prev->token)
+			slot = prev;
+	}
+	if (q->reading.storage == n.storage && q->reading.index == n.index)
+		wipe(&q->reading, sizeof q->reading);
+	if (!slot || s->notice_sequence == UINT64_MAX)
+		return 0;
+	n.token = ++s->notice_sequence;
+	n.time = q->last;
+	*slot = n;
+	return n.token;
+}
+
+static enum cell_wms_result sms_result(struct cell_service *s, const QcomQmiMessage *m)
+{
+	struct cell_wms_event e = { 0 };
+	enum cell_wms_result result = wms_complete(&s->sms, m->transaction, m->message,
+						 m->tlvs, m->length, &e);
+	if (m->message == CELL_WMS_READ && result != CELL_WMS_IGNORED) {
+		reap(s);
+		struct cell_wms_notice *n = &s->stored.reading;
+		if (result == CELL_WMS_ACCEPTED) {
+			if (!n->token || !s->listening || !ready(s)) {
+				result = CELL_WMS_EXPIRED;
+			} else {
+				e.notice = n->token;
+				e.has_ims = n->has_ims;
+				e.ims = n->ims;
+				if (s->inbox.config.session)
+					(void)cell_inbox_incoming(&s->inbox, &e);
+				else if (s->consumer.incoming)
+					(void)s->consumer.incoming(s->consumer.owner, &e);
+			}
+		}
+		wipe(n, sizeof *n);
+	}
+	wipe(&e, sizeof e);
+	return result;
+}
+
 static void receive_sms(struct cell_service *s, const QcomQmiMessage *m)
 {
 	struct cell_wms_event e;
@@ -27,6 +102,8 @@ static void receive_sms(struct cell_service *s, const QcomQmiMessage *m)
 	if (!ready(s) || !s->listening || m->message != CELL_WMS_REPORT)
 		return;
 	if (cell_wms_receive(&s->sms, m->message, m->tlvs, m->length, &e) != CELL_WMS_NONE) {
+		if (e.kind == CELL_WMS_STORED && s->consumer.incoming)
+			e.notice = remember(s, m);
 		int room = s->count < s->consumer.capacity;
 		int accepted = 0;
 		if (!e.ack_required || room) {
@@ -61,16 +138,19 @@ static void changed(void *context, enum cell_source source, enum cell_control_ev
 		if (event == CELL_LOST) {
 			cell_inbox_reset(&s->inbox);
 			cell_wms_reset(&s->sms);
+			wipe(&s->stored, sizeof s->stored);
 			clear_receipts(s);
 			s->listening = 0;
 		} else if (event == CELL_NOTICE) {
 			receive_sms(s, m);
 		} else if (event == CELL_REPLY) {
-			r.sms = cell_wms_reply(&s->sms, m->transaction, m->message, m->tlvs, m->length);
+			r.sms = sms_result(s, m);
 			if (r.sms == CELL_WMS_ACCEPTED && m->message == CELL_WMS_REPORT)
 				s->listening = s->enable_pending;
 		} else {
 			r.sms = cell_wms_expire(&s->sms, m->transaction);
+			if (m->message == CELL_WMS_READ)
+				wipe(&s->stored.reading, sizeof s->stored.reading);
 		}
 	} else if (source == CELL_VOICE) {
 		if (event == CELL_LOST)
@@ -94,6 +174,14 @@ static int can_send(void *context, enum cell_source source, uint16_t tid, uint16
 		return !s->suspended;
 	if (!ready(s))
 		return 0;
+	if (source == CELL_WMS && message == CELL_WMS_READ) {
+		const struct cell_stored_state *q = &s->stored;
+		if (!q->now || !s->listening)
+			return 0;
+		uint64_t now = q->now(s->consumer.owner);
+		if (now < q->last || !fresh(&q->reading, now, q->lifetime))
+			return 0;
+	}
 	if (source == CELL_WMS)
 		return s->sms.waiting == tid && s->sms.message == message &&
 		       (message != CELL_WMS_SEND || cell_sms_ready(&s->link->status));
@@ -168,7 +256,9 @@ void cell_service_close(struct cell_service *s)
 	cell_inbox_reset(&s->inbox);
 	cell_wms_reset(&s->sms);
 	clear_receipts(s);
+	uint64_t sequence = s->notice_sequence;
 	wipe(s, sizeof *s);
+	s->notice_sequence = sequence;
 }
 
 static uint16_t submit_sms(struct cell_service *s, struct cell_wms_request *r)
@@ -181,6 +271,36 @@ static uint16_t submit_sms(struct cell_service *s, struct cell_wms_request *r)
 		return 0;
 	}
 	return tid;
+}
+
+int cell_service_storage(struct cell_service *s, uint64_t (*now)(void *owner), uint64_t lifetime)
+{
+	if (!ready(s) || !s->consumer.incoming || !now || !lifetime || s->listening || s->sms.waiting)
+		return -1;
+	s->stored = (struct cell_stored_state){ .now = now, .last = now(s->consumer.owner), .lifetime = lifetime };
+	return 0;
+}
+
+uint16_t cell_service_read_notice(struct cell_service *s, uint64_t ticket, int confirmed)
+{
+	if (!ready(s) || !s->listening || !ticket || confirmed != 1 || s->sms.waiting || s->sms.parts || s->count)
+		return 0;
+	reap(s);
+	for (unsigned i = 0; i < CELL_STORED_SLOTS; i++) {
+		struct cell_wms_notice *n = &s->stored.queue[i];
+		if (n->token != ticket)
+			continue;
+		struct cell_wms_request r;
+		if (!wms_read(&s->sms, n, cell_control_next(s->link, CELL_WMS), &r))
+			return 0;
+		s->stored.reading = *n;
+		wipe(n, sizeof *n);
+		uint16_t tid = submit_sms(s, &r);
+		if (!tid)
+			wipe(&s->stored.reading, sizeof s->stored.reading);
+		return tid;
+	}
+	return 0;
 }
 
 static uint16_t submit_voice(struct cell_service *s, struct cell_voice_request *r)
@@ -210,6 +330,7 @@ int cell_service_pump(struct cell_service *s)
 {
 	if (!s || !s->link)
 		return -1;
+	reap(s);
 	if (s->sms.tracker)
 		(void)cell_wms_expire_reports(&s->sms);
 	if (s->inbox.config.session)
@@ -249,6 +370,7 @@ uint16_t cell_service_watch(struct cell_service *s, enum cell_source source, uin
 		s->enable_pending = (uint8_t)enable;
 		if (!enable) {
 			s->listening = 0;
+			wipe(&s->stored, sizeof s->stored);
 			cell_inbox_reset(&s->inbox);
 			clear_receipts(s);
 		}

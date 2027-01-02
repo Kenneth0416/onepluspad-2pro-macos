@@ -81,6 +81,8 @@ static int allowed(unsigned source, uint16_t message, size_t bytes)
 {
 	if (source == CELL_NAS)
 		return message == 0x004f && !bytes;
+	if (source == CELL_WMS && message == 0x22)
+		return bytes == 12 || bytes == 16;
 	if (source == CELL_WMS)
 		return bytes && (message == 1 || message == 0x20 || message == 0x37 || message == 0x47);
 	if (source == CELL_VOICE && message == 0x2f)
@@ -98,6 +100,11 @@ int cell_control_submit(struct cell_link *link, enum cell_source source, uint16_
 	if (!a || a->tid || !tid || tid != a->reserved || tid != link->serial || (unsigned)source >= link->ports ||
 	    !link->remote[source] || link->waiting[source] == tid || bytes > CELL_ACTION_BODY ||
 	    (bytes && !body) || !allowed(source, message, bytes))
+		return -1;
+	/* A Raw Read is bound to a newly indicated, explicitly accepted
+	 * storage location by the service. No generic read-through client. */
+	if (source == CELL_WMS && message == 0x22 &&
+	    (!link->control->can_send || link->control->can_send(link->control->context, source, tid, message) != 1))
 		return -1;
 	a->reserved = 0;
 	data[0] = QCOM_QMI_REQUEST;

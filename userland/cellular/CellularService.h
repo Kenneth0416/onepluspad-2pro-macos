@@ -31,6 +31,12 @@ struct cell_consumer {
 	int (*incoming)(void *owner, const struct cell_wms_event *event);
 	int (*delivery)(void *owner, const struct cell_delivery_result *result);
 };
+enum { CELL_STORED_SLOTS = 16 };
+struct cell_stored_state {
+	struct cell_wms_notice queue[CELL_STORED_SLOTS], reading;
+	uint64_t (*now)(void *owner);
+	uint64_t last, lifetime;
+};
 struct cell_service {
 	struct cell_link *link;
 	struct cell_mpss *mpss;
@@ -40,6 +46,8 @@ struct cell_service {
 	struct cell_wms sms;
 	struct cell_inbox inbox;
 	struct cell_wms_receipt single;
+	struct cell_stored_state stored;
+	uint64_t notice_sequence;
 	size_t head, count;
 	uint8_t listening, enable_pending, suspended;
 };
@@ -52,6 +60,12 @@ int cell_service_open(struct cell_service *s, struct cell_link *link, struct cel
 /* Optional before enabling REPORT. The service supplies the session. A
  * service reset erases all pooled segments and requires a fresh binding. */
 int cell_service_inbox(struct cell_service *s, const struct cell_inbox_config *config);
+/* Optional before enabling REPORT. Use monotonic owner ticks and a short
+ * lifetime. The incoming callback receives an opaque ticket for new 3GPP
+ * notifications. Only the same consumer can request a single unread MT
+ * message after the callback returns. No listing, deletion or tag changes. */
+int cell_service_storage(struct cell_service *s, uint64_t (*now)(void *owner), uint64_t lifetime);
+uint16_t cell_service_read_notice(struct cell_service *s, uint64_t ticket, int confirmed);
 void cell_service_close(struct cell_service *s);
 void cell_service_pause(struct cell_service *s);
 void cell_service_resume(struct cell_service *s);
