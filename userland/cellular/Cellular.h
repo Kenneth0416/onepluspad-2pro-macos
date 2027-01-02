@@ -9,7 +9,13 @@
 extern "C" {
 #endif
 
-enum cell_source { CELL_UIM, CELL_NAS, CELL_WDS, CELL_WMS, CELL_IMSA, CELL_SOURCES };
+/* CELL_SOURCES stays the size of the original instance array. VOICE
+ * adds one port. IMS registration shares the IMSA service client. */
+enum cell_source {
+	CELL_UIM, CELL_NAS, CELL_WDS, CELL_WMS, CELL_IMSA, CELL_SOURCES,
+	CELL_VOICE = CELL_SOURCES, CELL_IMS_REG, CELL_WDS_SETTINGS, CELL_STATUS_COUNT
+};
+enum { CELL_VOICE_PORTS = CELL_SOURCES + 1, CELL_WDS_FILTER_BYTES = 7 };
 enum cell_result {
 	CELL_OFFLINE, CELL_PENDING, CELL_VALID, CELL_REFUSED, CELL_MALFORMED,
 	CELL_QUEUE_FULL, CELL_EXPIRED, CELL_STALE
@@ -47,14 +53,47 @@ struct cell_ims {
 	enum cell_access sms_access, voice_access;
 };
 
+/* libqmi qmi-enums-imsa.h:50-55 and qmi-enums-voice.h:62-133. */
+enum cell_ims_reg { IMS_REG_UNKNOWN, IMS_REG_NONE, IMS_REGISTERING, IMS_REGISTERED, IMS_REG_LIMITED };
+struct cell_ims_registration {
+	enum cell_ims_reg state;
+	enum cell_access access;
+};
+
+enum cell_call_state {
+	CALL_UNKNOWN, CALL_ORIGINATING, CALL_INCOMING, CALL_ACTIVE, CALL_CONTROL,
+	CALL_ALERTING, CALL_HELD, CALL_WAITING, CALL_DISCONNECTING, CALL_ENDED,
+	CALL_SETUP, CALL_PREALERTING, CALL_STATES
+};
+enum cell_call_type { CALL_VOICE, CALL_VOICE_IP, CALL_TYPES };
+enum cell_call_mode { CALL_MODE_UNKNOWN, CALL_CDMA, CALL_GSM, CALL_UMTS, CALL_LTE, CALL_MODES };
+
+struct cell_calls {
+	uint8_t current; /* ordinary calls excluding CALL_ENDED */
+	uint8_t count[CALL_STATES][CALL_TYPES][CALL_MODES];
+};
+
 struct cell_status {
-	enum cell_result source[CELL_SOURCES];
+	enum cell_result source[CELL_STATUS_COUNT];
 	enum cell_sim sim;
 	struct cell_serving serving;
 	enum cell_packet bearer;
 	uint8_t reconfigure;
 	enum cell_sms_transport sms_transport;
 	struct cell_ims ims;
+	struct cell_ims_registration ims_registration;
+	struct cell_calls calls;
+	uint8_t data_families; /* enabled MAP families, no addresses */
+};
+
+/* Network-order bytes, IPv4 in the first four octets. A set DNS bit
+ * indicates that the corresponding slot has a nonzero address. */
+struct cell_ip_settings {
+	uint64_t generation;
+	enum cell_map_family family;
+	uint32_t mtu;
+	uint8_t prefix, has_gateway, gateway_prefix, dns_mask;
+	uint8_t address[16], gateway[16], dns[2][16];
 };
 
 /* One single-threaded MPSS QRTR link. Instances are the exact announcements
@@ -62,13 +101,22 @@ struct cell_status {
 struct cell_link {
 	QcomQrtr router;
 	struct cell_status status;
-	uint32_t first_port, instances[CELL_SOURCES], remote[CELL_SOURCES];
-	uint16_t serial, waiting[CELL_SOURCES];
+	uint32_t first_port, instances[CELL_VOICE_PORTS], remote[CELL_STATUS_COUNT];
+	uint16_t serial, waiting[CELL_STATUS_COUNT];
+	uint8_t ports;
 	struct cell_map_route map;
+	struct cell_ip_settings settings;
 };
 
 int cell_start(struct cell_link *link, QcomQrtrSend queue, void *context,
 	       uint32_t node, uint32_t first_port, const uint32_t instances[CELL_SOURCES]);
+/* Optional, immediately after cell_start and before receiving any frames.
+ * The owner reserves first_port + CELL_VOICE and supplies VOICE indications. */
+int cell_watch_voice(struct cell_link *link, uint32_t instance);
+/* Optional: reserve the provider's new generation before MAP binding.
+ * Only on an already-up WDS client. The snapshot expires on link changes. */
+int cell_wds_request(struct cell_link *link, uint64_t generation);
+const struct cell_ip_settings *cell_wds_current(const struct cell_link *link, uint64_t generation);
 int cell_receive(struct cell_link *link, const uint8_t *frame, uint32_t length);
 /* Drain an outstanding QRTR flow-control acknowledgement on a writable event. */
 int cell_flush(struct cell_link *link);

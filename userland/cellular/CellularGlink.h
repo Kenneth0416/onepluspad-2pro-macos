@@ -14,7 +14,7 @@ struct cell_mpss_route {
 };
 
 /* QcomQrtr.c control() carries the command and four words. The only
- * outgoing QMI payload here is the shorter, parameterless GET header. */
+ * outgoing QMI payloads are shorter status requests, including the WDS filter. */
 struct cell_mpss_frame {
 	uint8_t bytes[QCOM_QRTR_HEADER + 5 * sizeof(uint32_t)];
 	uint8_t length;
@@ -25,7 +25,9 @@ struct cell_mpss {
 	struct cell_mpss_route route;
 	QcomGlink *edge;
 	QcomGlinkChannel *channel;
-	struct cell_mpss_frame hello, resume[CELL_SOURCES], query[CELL_SOURCES];
+	struct cell_mpss_frame hello, resume[CELL_VOICE_PORTS], query[CELL_STATUS_COUNT];
+	uint32_t voice_instance;
+	uint8_t watch_voice, use_settings;
 	uint16_t serial;
 	uint64_t map_generation;
 };
@@ -37,8 +39,10 @@ enum cell_mpss_state { CELL_MPSS_ERROR = -1, CELL_MPSS_DOWN, CELL_MPSS_READY, CE
  * mapping or power-up is performed by this binding. */
 int cell_mpss_bind(struct cell_mpss *client, QcomGlink *edge, const struct cell_mpss_route *route,
 		   uint8_t *storage, size_t bytes, uint32_t count);
+/* Optional, once after bind and before the first poll. Persists over reopen. */
+int cell_mpss_watch_voice(struct cell_mpss *client, uint32_t instance);
 /* Call after each owner qcom_glink_poll(), including writable events, and
- * after an explicit cell_refresh(). Inspect link.status on the owner thread. */
+ * after cell_refresh() or cell_wds_request(). Inspect link.status on the owner thread. */
 enum cell_mpss_state cell_mpss_drain(struct cell_mpss *client);
 /* After the owner stops polling, before disposing the edge. QcomGlink
  * holds the owner's receive storage until the edge itself is discarded. */

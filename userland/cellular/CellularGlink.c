@@ -34,16 +34,26 @@ static int enqueue(void *context, const uint8_t *frame, uint32_t n)
 	} else {
 		uint32_t i = word(frame, FROM_PORT) - m->route.first_port;
 
-		if (i >= CELL_SOURCES)
+		if (i >= m->link.ports)
 			return -1;
-		if (type == QCOM_QRTR_RESUME_TX)
+		if (type == QCOM_QRTR_RESUME_TX) {
 			slot = &m->resume[i];
-		else if (type == QCOM_QRTR_DATA && n >= QCOM_QRTR_HEADER + QCOM_QMI_HEADER &&
-			 word(frame, PAYLOAD) == QCOM_QMI_HEADER && frame[QCOM_QRTR_HEADER] == QCOM_QMI_REQUEST &&
-			 m->link.waiting[i] && m->link.waiting[i] == transaction(frame))
+		} else if (type == QCOM_QRTR_DATA && n >= QCOM_QRTR_HEADER + QCOM_QMI_HEADER &&
+			   frame[QCOM_QRTR_HEADER] == QCOM_QMI_REQUEST) {
+			/* Queries may share a physical IMSA or WDS port. */
+			if (i == CELL_IMSA && m->link.waiting[CELL_IMS_REG] == transaction(frame))
+				i = CELL_IMS_REG;
+			if (i == CELL_WDS && m->link.waiting[CELL_WDS_SETTINGS] == transaction(frame))
+				i = CELL_WDS_SETTINGS;
+			unsigned bytes = QCOM_QMI_HEADER + (i == CELL_WDS_SETTINGS ? CELL_WDS_FILTER_BYTES : 0);
+
+			if (word(frame, PAYLOAD) != bytes || n != QCOM_QRTR_HEADER + ((bytes + 3u) & ~3u) ||
+			    !m->link.waiting[i] || m->link.waiting[i] != transaction(frame))
+				return -1;
 			slot = &m->query[i];
-		else
+		} else {
 			return -1;
+		}
 	}
 	__builtin_memcpy(slot->bytes, frame, n);
 	slot->length = (uint8_t)n;
@@ -55,11 +65,14 @@ static void offline(struct cell_mpss *m)
 	if (m->link.router.send) {
 		m->serial = m->link.serial;
 		m->map_generation = m->link.map.generation;
+		m->use_settings = m->link.status.source[CELL_WDS_SETTINGS] != CELL_OFFLINE;
 	}
 	cell_stop(&m->link);
 	m->hello.length = 0;
-	for (unsigned i = 0; i < CELL_SOURCES; i++)
-		m->resume[i].length = m->query[i].length = 0;
+	for (unsigned i = 0; i < CELL_VOICE_PORTS; i++)
+		m->resume[i].length = 0;
+	for (unsigned i = 0; i < CELL_STATUS_COUNT; i++)
+		m->query[i].length = 0;
 }
 
 static void state(void *context, QcomGlinkChannel *channel, int up)
@@ -72,6 +85,10 @@ static void state(void *context, QcomGlinkChannel *channel, int up)
 	if (up && !cell_start(&m->link, enqueue, m, m->route.node, m->route.first_port, m->route.instances)) {
 		m->link.serial = m->serial;
 		m->link.map.generation = m->map_generation;
+		if (m->use_settings)
+			m->link.status.source[CELL_WDS_SETTINGS] = CELL_STALE;
+		if (m->watch_voice && cell_watch_voice(&m->link, m->voice_instance))
+			offline(m);
 	}
 }
 
@@ -87,16 +104,20 @@ static void receive(void *context, QcomGlinkChannel *channel, const uint8_t *fra
 	if (word(frame, TYPE) == QCOM_QRTR_DATA) {
 		uint32_t i = word(frame, TO_PORT) - link->first_port;
 
-		if (i >= CELL_SOURCES || !link->remote[i] || word(frame, TO_NODE) != m->route.node ||
+		if (i >= link->ports || !link->remote[i] || word(frame, TO_NODE) != m->route.node ||
 		    word(frame, FROM_NODE) != link->router.remote_node || word(frame, FROM_PORT) != link->remote[i])
 			return;
 	}
 	if (cell_receive(link, frame, n) < 0)
 		return;
 	/* A server can disappear and return at the same address in one poll. */
-	for (unsigned i = 0; i < CELL_SOURCES; i++)
-		if (!link->remote[i])
-			m->resume[i].length = m->query[i].length = 0;
+	for (unsigned i = 0; i < CELL_STATUS_COUNT; i++) {
+		if (link->remote[i])
+			continue;
+		if (i < CELL_VOICE_PORTS)
+			m->resume[i].length = 0;
+		m->query[i].length = 0;
+	}
 }
 
 int cell_mpss_bind(struct cell_mpss *m, QcomGlink *edge, const struct cell_mpss_route *r,
@@ -120,6 +141,16 @@ int cell_mpss_bind(struct cell_mpss *m, QcomGlink *edge, const struct cell_mpss_
 	m->route = *r;
 	m->edge = edge;
 	m->channel = channel;
+	return 0;
+}
+
+int cell_mpss_watch_voice(struct cell_mpss *m, uint32_t instance)
+{
+	if (!m || !m->channel || m->channel->up || m->watch_voice ||
+	    m->route.first_port > QCOM_QRTR_PORT_CTRL - CELL_VOICE_PORTS)
+		return -1;
+	m->voice_instance = instance;
+	m->watch_voice = 1;
 	return 0;
 }
 
@@ -156,7 +187,7 @@ enum cell_mpss_state cell_mpss_drain(struct cell_mpss *m)
 	/* A timeout, indication or service replacement can supersede a queued GET.
 	 * Send flow control before any new query on the same connection. */
 	for (unsigned pass = 0; pass < 2 && rc == CELL_MPSS_READY; pass++)
-		for (unsigned i = 0; i < CELL_SOURCES && rc == CELL_MPSS_READY; i++) {
+		for (unsigned i = 0; i < (pass ? CELL_STATUS_COUNT : m->link.ports) && rc == CELL_MPSS_READY; i++) {
 			struct cell_mpss_frame *slot = pass ? &m->query[i] : &m->resume[i];
 
 			if (!slot->length)
@@ -178,6 +209,9 @@ void cell_mpss_end(struct cell_mpss *m)
 		offline(m);
 		m->channel->client = (QcomGlinkClient){ 0 };
 		m->channel->context = NULL;
+		m->watch_voice = 0;
+		m->use_settings = 0;
+		m->voice_instance = 0;
 		m->channel = NULL;
 		m->edge = NULL;
 	}

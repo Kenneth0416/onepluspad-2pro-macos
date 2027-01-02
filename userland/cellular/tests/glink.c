@@ -88,6 +88,41 @@ static void connect_peer(QcomQrtr *peer)
 	assert(client.link.waiting[CELL_WDS] && cell_mpss_drain(&client) == CELL_MPSS_BLOCKED);
 }
 
+static void current_ip(QcomQrtr *peer)
+{
+	const uint8_t card[] = { 4, 0, 0, 0x32, 0, 32, 0, 0x10, 29, 0,
+		0, 0, 255, 255, 255, 255, 255, 255, 1, 1, 0, 0, 0, 0, 1,
+		2, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+	const uint8_t attached[] = { 4, 0, 0, 0x24, 0, 8, 0, 1, 5, 0, 1, 0, 1, 2, 0 };
+	uint8_t up[] = { 4, 0, 0, 0x22, 0, 5, 0, 1, 2, 0, 2, 0 };
+	unsigned i = CELL_WDS_SETTINGS;
+	uint32_t port = route.first_port + CELL_WDS;
+
+	assert(!qcom_qrtr_add_service(peer, 11, route.instances[CELL_UIM], SERVER + 3, NULL, NULL));
+	assert(!qcom_qrtr_send_data(peer, SERVER + 3, route.node, route.first_port + CELL_UIM, card, sizeof card));
+	assert(!qcom_qrtr_add_service(peer, 3, route.instances[CELL_NAS], SERVER + 4, NULL, NULL));
+	assert(!qcom_qrtr_send_data(peer, SERVER + 4, route.node, route.first_port + CELL_NAS,
+				    attached, sizeof attached));
+	assert(!qcom_qrtr_send_data(peer, SERVER, route.node, port, up, sizeof up));
+	assert(!cell_wds_request(&client.link, 8) && cell_mpss_drain(&client) == CELL_MPSS_BLOCKED);
+	command(QCOM_GLINK_RX_DONE_W_REUSE, RCID, INTENT, NULL, 0);
+	const uint8_t *get = outgoing(QCOM_QRTR_DATA);
+
+	assert(get[12] == port && get[20] == 14 && get[28] == SERVER && get[QCOM_QRTR_HEADER + 3] == 0x2d);
+	uint16_t txid = client.link.waiting[i];
+	const uint8_t ip[] = { 2, txid, txid >> 8, 0x2d, 0, 32, 0, 2, 4, 0, 0, 0, 0, 0,
+		0x2b, 1, 0, 4, 0x29, 4, 0, 0xdc, 5, 0, 0,
+		0x1e, 4, 0, 7, 2, 0, 192, 0x21, 4, 0, 0, 255, 255, 255 };
+	assert(!qcom_qrtr_send_data(peer, SERVER, route.node, port, ip, sizeof ip));
+	assert(cell_wds_current(&client.link, 8) && client.link.settings.prefix == 24);
+
+	assert(!cell_wds_request(&client.link, 9) && client.query[i].length);
+	up[sizeof up - 1] = 1;
+	assert(!qcom_qrtr_send_data(peer, SERVER, route.node, port, up, sizeof up));
+	assert(cell_mpss_drain(&client) == CELL_MPSS_READY && !client.query[i].length);
+	assert(client.link.status.source[i] == CELL_STALE && !client.link.settings.mtu);
+}
+
 int main(void)
 {
 	QcomQrtr peer;
@@ -99,6 +134,8 @@ int main(void)
 	assert(!cell_mpss_bind(&client, &edge, &route, storage, sizeof storage, 2));
 	assert(cell_mpss_bind(&other, &edge, &route, storage, sizeof storage, 2) < 0);
 	assert(cell_mpss_drain(&client) == CELL_MPSS_DOWN);
+	assert(!cell_mpss_watch_voice(&client, 0x107));
+	assert(cell_mpss_watch_voice(&client, 0x107) < 0);
 	command(QCOM_GLINK_VERSION_ACK, 1, QCOM_GLINK_FEATURE_INTENT_REUSE, NULL, 0);
 	connect_peer(&peer);
 	uint16_t tid = client.link.waiting[CELL_WDS];
@@ -130,15 +167,33 @@ int main(void)
 	assert(ack[QCOM_QRTR_HEADER + 8] == route.first_port + CELL_WDS);
 	assert(!client.query[CELL_WDS].length && client.link.status.source[CELL_WDS] == CELL_EXPIRED);
 
+	current_ip(&peer);
+
+	/* One IMSA port, two snapshots, only one remote intent at a time. */
+	assert(!qcom_qrtr_add_service(&peer, 33, route.instances[CELL_IMSA], SERVER + 1, NULL, NULL));
+	command(QCOM_GLINK_RX_DONE_W_REUSE, RCID, INTENT, NULL, 0);
+	uint32_t before = th;
+	assert(cell_mpss_drain(&client) == CELL_MPSS_BLOCKED);
+	assert(before < th && tx[before + 16 + QCOM_QRTR_HEADER + 3] == 0x21);
+	command(QCOM_GLINK_RX_DONE_W_REUSE, RCID, INTENT, NULL, 0);
+	const uint8_t *reg = outgoing(QCOM_QRTR_DATA);
+	assert(reg[12] == route.first_port + CELL_IMSA && reg[QCOM_QRTR_HEADER + 3] == 0x20);
+	assert(!qcom_qrtr_add_service(&peer, 9, 0x107, SERVER + 2, NULL, NULL));
+	const uint8_t calls[] = { 4, 0, 0, 0x2e, 0, 11, 0, 1, 8, 0, 1, 1, 3, 2, 1, 4, 0, 0 };
+	assert(!qcom_qrtr_send_data(&peer, SERVER + 2, route.node, route.first_port + CELL_VOICE,
+				    calls, sizeof calls));
+	assert(client.link.status.calls.current == 1);
 	assert(!cell_refresh(&client.link, CELL_WDS));
 	unsigned last = client.link.waiting[CELL_WDS];
-	/* An expired binding still has queued data on the separate endpoint. */
-	client.link.map.generation = 9;
 	command(QCOM_GLINK_CLOSE, RCID, 0, NULL, 0);
 	assert(cell_mpss_drain(&client) == CELL_MPSS_DOWN && !client.query[CELL_WDS].length);
 	assert(client.link.status.source[CELL_WDS] == CELL_OFFLINE);
+	assert(!client.link.status.calls.current && !client.link.waiting[CELL_IMS_REG]);
 	connect_peer(&peer);
+	assert(!qcom_qrtr_add_service(&peer, 9, 0x107, SERVER + 2, NULL, NULL));
+	assert(client.link.status.source[CELL_VOICE] == CELL_PENDING && !client.link.status.calls.current);
 	assert(client.link.map.generation == 9 && !cell_map_active(&client.link, 9));
+	assert(client.link.status.source[CELL_WDS_SETTINGS] == CELL_STALE && !client.link.settings.mtu);
 	assert(client.link.waiting[CELL_WDS] != last && client.link.waiting[CELL_WDS] != tid);
 	incoming(NULL, reply, sizeof reply);
 	assert(client.link.status.source[CELL_WDS] == CELL_PENDING);

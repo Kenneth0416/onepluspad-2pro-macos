@@ -242,7 +242,12 @@ int main(void)
 	assert(cell_macos_data_state(&s, "rmnet0") == CELL_NO_IP);
 	count6 = 1;
 	assert(cell_macos_data_state(&s, "rmnet0") == CELL_CONFIGURED);
+	s.source[CELL_WDS_SETTINGS] = CELL_VALID;
+	assert(cell_macos_data_state(&s, "rmnet0") == CELL_DATA_UNKNOWN);
+	s.data_families = CELL_MAP_IPV4;
+	assert(cell_macos_data_state(&s, "rmnet0") == CELL_NO_IP);
 	count4 = 1;
+	assert(cell_macos_data_state(&s, "rmnet0") == CELL_CONFIGURED);
 	assert(!cell_network_read("rmnet0", &n) && n.ipv4 && n.ipv6);
 	wrong_type = 6;
 	assert(!cell_network_read("rmnet0", &n) && n.ipv4 && !n.ipv6);

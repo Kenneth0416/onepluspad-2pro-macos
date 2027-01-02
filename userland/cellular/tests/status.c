@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "Cellular.h"
+#include "CellularSms.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -10,9 +11,9 @@ static struct cell_link link;
 static QcomQrtr peer;
 static const uint32_t instances[] = { 0x102, 0x105, 0x108, 0x109, 0x10a };
 static const unsigned services[] = { 11, 3, 1, 5, 33 };
-static const unsigned gets[] = { 0x2f, 0x24, 0x22, 0x4a, 0x21 };
-static const unsigned indications[] = { 0x32, 0x24, 0x22, 0x4b, 0x24 };
-static unsigned sends, tid[CELL_SOURCES], reject, resumes;
+static const unsigned gets[] = { 0x2f, 0x24, 0x22, 0x4a, 0x21, [CELL_IMS_REG] = 0x20 };
+static const unsigned indications[] = { 0x32, 0x24, 0x22, 0x4b, 0x24, 0x2e };
+static unsigned sends, tid[CELL_STATUS_COUNT], reject, resumes;
 static uint8_t hello[64];
 static uint32_t hello_size;
 
@@ -35,7 +36,20 @@ static int outgoing(void *unused, const uint8_t *packet, uint32_t n)
 	const uint8_t *q = packet + QCOM_QRTR_HEADER;
 
 	assert(packet[4] == QCOM_QRTR_DATA && packet[8] == LOCAL && i < CELL_SOURCES);
-	assert(packet[20] == 7 && packet[24] == PEER && packet[28] == SERVER + i);
+	assert(packet[24] == PEER && packet[28] == SERVER + i);
+	if (i == CELL_WDS && q[3] == 0x2d) {
+		const uint8_t filter[] = { 0x2d, 0, 7, 0, 0x10, 4, 0, 0x10, 0xa3, 0, 0, 0, 0 };
+
+		assert(n == QCOM_QRTR_HEADER + 16 && packet[20] == 14 && !q[0]);
+		assert(!memcmp(q + 3, filter, sizeof filter));
+		tid[CELL_WDS_SETTINGS] = q[1] | q[2] << 8;
+		assert(tid[CELL_WDS_SETTINGS]);
+		sends++;
+		return 0;
+	}
+	assert(packet[20] == 7);
+	if (i == CELL_IMSA && q[3] == 0x20)
+		i = CELL_IMS_REG;
 	assert(n == QCOM_QRTR_HEADER + 8 && !q[0] && q[3] == gets[i]);
 	assert(!q[4] && !q[5] && !q[6] && !q[7]);
 	tid[i] = q[1] | q[2] << 8;
@@ -132,6 +146,132 @@ static const struct cell_map_route route = {
 	.exclusive = 1, .format = CELL_MAP_PLAIN_V1,
 	.rx = { 1504, 2, CELL_MAP_ALIGN4 }, .tx = { 1504, 2, CELL_MAP_ALIGN4 }
 };
+
+/* Only documentation addresses (RFC 5737 and RFC 3849). */
+static const uint8_t ip4[] = {
+	OK, 0x2b, 1, 0, 4, 0x29, 4, 0, 0xdc, 5, 0, 0,
+	0x1e, 4, 0, 7, 2, 0, 192, 0x21, 4, 0, 0, 0xff, 0xff, 0xff,
+	0x20, 4, 0, 1, 2, 0, 192, 0x15, 4, 0, 53, 100, 51, 198,
+	0x16, 4, 0, 54, 113, 0, 203
+};
+#define DOC6(n) 0x20,1,0x0d,0xb8,0,0,0,0,0,0,0,0,0,0,0,n
+static const uint8_t ip6[] = {
+	OK, 0x2b, 1, 0, 6, 0x29, 4, 0, 0, 5, 0, 0,
+	0x25, 17, 0, DOC6(7), 64, 0x26, 17, 0, DOC6(1), 128, 0x28, 16, 0, DOC6(53)
+};
+
+static void settings_reply(unsigned id, const uint8_t *data, uint32_t bytes)
+{
+	send_qmi(CELL_WDS, SERVER + CELL_WDS, id, QCOM_QMI_RESPONSE, 0x2d, data, bytes);
+}
+
+static void ip_settings(void)
+{
+	const struct cell_network ipv4 = { 1, 1, 0 };
+	struct cell_map_route r = route;
+	const struct cell_ip_settings *ip;
+	unsigned i = CELL_WDS_SETTINGS;
+
+	setup();
+	assert(cell_wds_request(&link, 1) < 0);
+	ready();
+	r.mtu = r.families = 0;
+	assert(cell_refresh(&link, i) < 0 && cell_wds_request(&link, 0) < 0);
+	assert(!cell_wds_request(&link, 1) && cell_wds_request(&link, 2) < 0);
+	assert(cell_map_bind(&link, &r) < 0);
+	settings_reply(tid[i] + 1, ip4, sizeof ip4);
+	assert(link.status.source[i] == CELL_PENDING && !cell_wds_current(&link, 1));
+	settings_reply(tid[i], ip4, sizeof ip4);
+	ip = cell_wds_current(&link, 1);
+	assert(ip && ip->family == CELL_MAP_IPV4 && ip->prefix == 24 && ip->mtu == 1500);
+	assert(!memcmp(ip->address, (uint8_t[]){ 192, 0, 2, 7 }, 4));
+	assert(ip->has_gateway && ip->gateway[3] == 1 && ip->gateway_prefix == 24);
+	assert(ip->dns_mask == 3 && ip->dns[0][0] == 198 && ip->dns[1][3] == 54);
+	assert(!cell_wds_current(&link, 2) && cell_map_bind(&link, &route) < 0);
+	r.mtu = 1499;
+	assert(cell_map_bind(&link, &r) < 0);
+	r.mtu = 0;
+	assert(!cell_map_bind(&link, &r) && cell_map_active(&link, 1));
+	assert(link.map.mtu == 1500 && link.map.families == CELL_MAP_IPV4);
+	assert(cell_wds_request(&link, 2) < 0);
+	assert(cell_data_state(&link.status, &ipv4) == CELL_CONFIGURED);
+	assert(cell_data_state(&link.status, &network) == CELL_NO_IP);
+	indicate(CELL_WDS, changes, sizeof changes);
+	assert(!cell_wds_current(&link, 1) && !link.settings.dns_mask && !link.settings.address[0]);
+	assert(!cell_map_active(&link, 1) && cell_wds_request(&link, 2) < 0);
+	indicate(CELL_WDS, up, sizeof up);
+	assert(cell_data_state(&link.status, &ipv4) == CELL_DATA_UNKNOWN);
+	assert(cell_wds_request(&link, 1) < 0 && !cell_wds_request(&link, 2));
+	unsigned old = tid[i];
+	indicate(CELL_WDS, off, sizeof off);
+	indicate(CELL_WDS, up, sizeof up);
+	assert(!cell_wds_request(&link, 3));
+	settings_reply(old, ip4, sizeof ip4);
+	assert(link.status.source[i] == CELL_PENDING);
+	settings_reply(tid[i], ip6, sizeof ip6);
+	ip = cell_wds_current(&link, 3);
+	assert(ip && ip->family == CELL_MAP_IPV6 && ip->mtu == 1280 && ip->prefix == 64);
+	assert(!memcmp(ip->address, (uint8_t[]){ DOC6(7) }, 16));
+	assert(ip->gateway_prefix == 128 && ip->has_gateway && ip->gateway[15] == 1);
+	assert(ip->dns_mask == 2 && ip->dns[1][15] == 53);
+	assert(cell_map_bind(&link, &r) < 0);
+	r.generation = 3;
+	assert(!cell_map_bind(&link, &r) && cell_map_active(&link, 3));
+	assert(cell_data_state(&link.status, &network) == CELL_CONFIGURED);
+	cell_map_unbind(&link, 2);
+	assert(cell_wds_current(&link, 3));
+	cell_map_unbind(&link, 3);
+	assert(!cell_wds_current(&link, 3) && !link.settings.address[0]);
+}
+
+static void settings_errors(void)
+{
+	const unsigned i = CELL_WDS_SETTINGS;
+	uint8_t bad[sizeof ip6];
+
+	ready();
+	assert(!cell_wds_request(&link, 1));
+	memcpy(bad, ip4, sizeof ip4);
+	bad[28] = 1; /* non-contiguous mask */
+	settings_reply(tid[i], bad, sizeof ip4);
+	assert(link.status.source[i] == CELL_MALFORMED && !link.settings.mtu);
+	assert(!cell_wds_request(&link, 2));
+	memcpy(bad, ip6, sizeof ip6);
+	bad[37] = 129;
+	settings_reply(tid[i], bad, sizeof ip6);
+	assert(link.status.source[i] == CELL_MALFORMED);
+	assert(!cell_wds_request(&link, 3));
+	bad[37] = 64;
+	bad[15] = 4; /* IPv6 MTU below 1280 */
+	settings_reply(tid[i], bad, sizeof ip6);
+	assert(link.status.source[i] == CELL_MALFORMED);
+	assert(!cell_wds_request(&link, 4));
+	settings_reply(tid[i], failed, sizeof failed);
+	assert(link.status.source[i] == CELL_REFUSED);
+	assert(!cell_wds_request(&link, 5));
+	cell_expire(&link, i, tid[i]);
+	settings_reply(tid[i], ip4, sizeof ip4);
+	assert(link.status.source[i] == CELL_EXPIRED && !cell_wds_current(&link, 5));
+	reject = 1;
+	assert(cell_wds_request(&link, 6) < 0 && link.status.source[i] == CELL_QUEUE_FULL);
+	reject = 0;
+	assert(cell_wds_request(&link, 6) < 0 && !cell_wds_request(&link, 7));
+	memcpy(bad, ip4, sizeof ip4);
+	memcpy(bad + sizeof ip4, ip6 + 18, 20); /* conflicting IPv6 address */
+	settings_reply(tid[i], bad, sizeof ip4 + 20);
+	assert(link.status.source[i] == CELL_MALFORMED);
+	assert(!cell_wds_request(&link, 8));
+	settings_reply(tid[i], ip4, 25); /* missing subnet mask */
+	assert(link.status.source[i] == CELL_MALFORMED);
+	assert(!cell_wds_request(&link, 9));
+	assert(!cell_refresh(&link, CELL_WDS));
+	reply(CELL_WDS, wds, sizeof wds);
+	settings_reply(tid[i], ip4, sizeof ip4);
+	assert(link.status.source[i] == CELL_STALE && !cell_wds_current(&link, 9));
+	assert(!cell_wds_request(&link, 10));
+	assert(!qcom_qrtr_add_service(&peer, 1, instances[CELL_WDS], 77, NULL, NULL));
+	assert(!link.waiting[i] && !cell_wds_current(&link, 10) && link.status.source[i] == CELL_STALE);
+}
 
 static void map_frames(void)
 {
@@ -340,15 +480,22 @@ static void messaging_and_voice(void)
 {
 	ready();
 	assert(link.status.sms_transport == SMS_UNKNOWN && link.status.ims.voice == IMS_UNKNOWN);
+	assert(!cell_sms_ready(&link.status));
 	const uint8_t wms[] = { OK, 0x10, 1, 0, 4 };
 	const uint8_t limited[] = { 1, 1, 0, 3 };
 	const uint8_t ims[] = { OK, 0x10, 4, 0, 2, 0, 0, 0, 0x11, 4, 0, 1, 0, 0, 0,
 				0x13, 4, 0, 1, 0, 0, 0, 0x14, 4, 0, 0, 0, 0, 0 };
 	const uint8_t voice[] = { 0x11, 4, 0, 2, 0, 0, 0 };
 	reply(CELL_WMS, wms, sizeof wms);
-	assert(link.status.sms_transport == SMS_FULL);
+	assert(link.status.sms_transport == SMS_FULL && cell_sms_ready(&link.status));
+	assert(!cell_refresh(&link, CELL_WMS));
+	assert(!cell_sms_ready(&link.status));
+	reply(CELL_WMS, wms, sizeof wms);
+	indicate(CELL_WDS, off, sizeof off);
+	assert(cell_sms_ready(&link.status));
+	indicate(CELL_WDS, up, sizeof up);
 	indicate(CELL_WMS, limited, sizeof limited);
-	assert(link.status.sms_transport == SMS_LIMITED);
+	assert(link.status.sms_transport == SMS_LIMITED && !cell_sms_ready(&link.status));
 	reply(CELL_IMSA, ims, sizeof ims);
 	assert(link.status.ims.sms == IMS_AVAILABLE && link.status.ims.sms_access == ACCESS_WWAN);
 	assert(link.status.ims.voice == IMS_LIMITED && link.status.ims.voice_access == ACCESS_WLAN);
@@ -359,6 +506,80 @@ static void messaging_and_voice(void)
 	reply(CELL_IMSA, failed, sizeof failed);
 	assert(link.status.source[CELL_IMSA] == CELL_REFUSED && link.status.ims.voice == IMS_UNKNOWN);
 	assert(cell_data_state(&link.status, &network) == CELL_CONFIGURED);
+}
+
+static void call_reports(void)
+{
+	const uint8_t registered[] = { OK, 0x12, 4, 0, 2, 0, 0, 0, 0x14, 4, 0, 1, 0, 0, 0 };
+	const uint8_t no_voice[] = { OK, 0x11, 4, 0, 0, 0, 0, 0 };
+	const uint8_t limited[] = { 0x11, 4, 0, 3, 0, 0, 0, 0x13, 4, 0, 2, 0, 0, 0 };
+	uint8_t calls[] = { 1, 43, 0, 6,
+		1, 3, 2, 1, 4, 0, 0, 2, 6, 0, 2, 2, 0, 0,
+		3, 7, 0, 2, 99, 0, 0, 4, 9, 2, 1, 4, 0, 0,
+		5, 3, 2, 2, 4, 0, 0, 6, 3, 10, 2, 4, 0, 0 };
+	const uint8_t idle[] = { 1, 1, 0, 0 };
+	const struct cell_status *s = &link.status;
+
+	setup();
+	assert(cell_watch_voice(&link, 0x107) < 0);
+	assert(!qcom_qrtr_add_service(&peer, 9, 0x107, SERVER + CELL_VOICE, NULL, NULL));
+	assert(!link.remote[CELL_VOICE] && !link.remote[CELL_IMS_REG] && sends == CELL_SOURCES);
+
+	sends = 0;
+	assert(!cell_start(&link, outgoing, NULL, LOCAL, FIRST, instances));
+	assert(!cell_watch_voice(&link, 0x107) && cell_watch_voice(&link, 0x107) < 0);
+	qcom_qrtr_init(&peer, PEER, incoming, NULL);
+	assert(!qcom_qrtr_receive(&peer, hello, hello_size));
+	assert(!qcom_qrtr_add_service(&peer, 9, 0x108, SERVER, NULL, NULL));
+	assert(!link.remote[CELL_VOICE]);
+	assert(!qcom_qrtr_add_service(&peer, 9, 0x107, SERVER + CELL_VOICE, NULL, NULL));
+	assert(s->source[CELL_VOICE] == CELL_PENDING && cell_refresh(&link, CELL_VOICE) < 0 && !sends);
+	assert(!qcom_qrtr_add_service(&peer, 33, instances[CELL_IMSA], SERVER + CELL_IMSA, NULL, NULL));
+	assert(sends == 2 && tid[CELL_IMS_REG] != tid[CELL_IMSA]);
+	send_qmi(CELL_IMSA, SERVER + CELL_IMSA, tid[CELL_IMS_REG], 2, 0x20, registered, sizeof registered);
+	assert(s->ims_registration.state == IMS_REGISTERED && s->ims_registration.access == ACCESS_WWAN);
+	assert(s->source[CELL_IMSA] == CELL_PENDING && s->ims.voice == IMS_UNKNOWN);
+	reply(CELL_IMSA, no_voice, sizeof no_voice);
+	assert(s->ims.voice == IMS_UNAVAILABLE && s->ims_registration.state == IMS_REGISTERED);
+	assert(!cell_refresh(&link, CELL_IMS_REG));
+	send_qmi(CELL_IMSA, SERVER + CELL_IMSA, 0, 4, 0x23, limited, sizeof limited);
+	send_qmi(CELL_IMSA, SERVER + CELL_IMSA, tid[CELL_IMS_REG], 2, 0x20, registered, sizeof registered);
+	assert(s->ims_registration.state == IMS_REG_LIMITED && s->ims_registration.access == ACCESS_IWLAN);
+
+	send_qmi(CELL_VOICE, SERVER, 0, 4, 0x2e, calls, sizeof calls);
+	assert(s->source[CELL_VOICE] == CELL_PENDING);
+	indicate(CELL_VOICE, calls, sizeof calls);
+	assert(s->source[CELL_VOICE] == CELL_VALID && s->calls.current == 4);
+	assert(s->calls.count[CALL_ACTIVE][CALL_VOICE_IP][CALL_LTE] == 2);
+	assert(s->calls.count[CALL_ENDED][CALL_VOICE_IP][CALL_LTE] == 1);
+	assert(s->calls.count[CALL_HELD][CALL_VOICE][CALL_GSM] == 1);
+	assert(s->calls.count[CALL_WAITING][CALL_VOICE][CALL_MODE_UNKNOWN] == 1);
+	assert(!cell_refresh(&link, CELL_IMS_REG));
+	cell_expire(&link, CELL_IMS_REG, tid[CELL_IMS_REG]);
+	assert(s->ims_registration.state == IMS_REG_UNKNOWN && s->ims.voice == IMS_UNAVAILABLE);
+	assert(s->calls.current == 4);
+
+	calls[11] = 1; /* duplicate within the same snapshot */
+	indicate(CELL_VOICE, calls, sizeof calls);
+	assert(s->source[CELL_VOICE] == CELL_MALFORMED && !s->calls.current);
+	calls[11] = 2;
+	calls[3]++;
+	indicate(CELL_VOICE, calls, sizeof calls);
+	assert(s->source[CELL_VOICE] == CELL_MALFORMED);
+	indicate(CELL_VOICE, idle, sizeof idle);
+	assert(s->source[CELL_VOICE] == CELL_VALID && !s->calls.current);
+	calls[3]--;
+	indicate(CELL_VOICE, calls, sizeof calls);
+	assert(!qcom_qrtr_add_service(&peer, 9, 0x107, 72, NULL, NULL));
+	assert(s->source[CELL_VOICE] == CELL_OFFLINE && !s->calls.current);
+	assert(s->source[CELL_IMSA] == CELL_VALID && sends == 4);
+	link.serial = UINT16_MAX;
+	assert(!cell_refresh(&link, CELL_IMSA) && tid[CELL_IMSA] == 1);
+	link.serial = UINT16_MAX;
+	assert(!cell_refresh(&link, CELL_IMS_REG) && tid[CELL_IMS_REG] == 2);
+	assert(!qcom_qrtr_add_service(&peer, 33, instances[CELL_IMSA], 73, NULL, NULL));
+	assert(s->source[CELL_IMSA] == CELL_OFFLINE && s->source[CELL_IMS_REG] == CELL_OFFLINE);
+	assert(!link.waiting[CELL_IMSA] && !link.waiting[CELL_IMS_REG]);
 }
 
 static void transactions(void)
@@ -418,8 +639,13 @@ static void field_errors(void)
 
 static void service_loss(void)
 {
+	struct cell_map_route r = route;
+
 	ready();
-	assert(!cell_map_bind(&link, &route));
+	r.mtu = r.families = 0;
+	assert(!cell_wds_request(&link, 1));
+	settings_reply(tid[CELL_WDS_SETTINGS], ip6, sizeof ip6);
+	assert(!cell_map_bind(&link, &r));
 	/* Ambiguity must never switch an established client to another instance. */
 	assert(!qcom_qrtr_add_service(&peer, services[CELL_WDS], instances[CELL_WDS], 77, NULL, NULL));
 	assert(link.status.source[CELL_WDS] == CELL_OFFLINE && link.status.bearer == PDN_UNKNOWN);
@@ -434,13 +660,19 @@ static void service_loss(void)
 	send_qmi(CELL_WDS, SERVER + CELL_WDS, previous, 2, gets[CELL_WDS], wds, sizeof wds);
 	assert(link.status.source[CELL_WDS] == CELL_PENDING);
 	reply(CELL_WDS, wds, sizeof wds);
-	assert(cell_data_state(&link.status, &network) == CELL_CONFIGURED);
-	assert(!cell_map_active(&link, 1));
+	assert(!cell_map_active(&link, 1) && !cell_wds_current(&link, 1));
+	assert(link.status.source[CELL_WDS_SETTINGS] == CELL_STALE && !link.settings.mtu);
+	assert(cell_data_state(&link.status, &network) == CELL_DATA_UNKNOWN);
+	r.generation = 2;
+	assert(cell_map_bind(&link, &r) < 0 && !cell_wds_request(&link, 2));
+	settings_reply(tid[CELL_WDS_SETTINGS], ip6, sizeof ip6);
+	assert(!cell_map_bind(&link, &r) && cell_data_state(&link.status, &network) == CELL_CONFIGURED);
 	remove[36] = services[CELL_UIM];
 	remove[40] = 2;
 	remove[48] = SERVER + CELL_UIM;
 	assert(!cell_receive(&link, remove, sizeof remove));
 	assert(link.status.source[CELL_UIM] == CELL_OFFLINE && link.status.sim == SIM_UNKNOWN);
+	assert(!cell_wds_current(&link, 2) && !link.settings.mtu && !cell_map_active(&link, 2));
 	assert(link.status.source[CELL_NAS] == CELL_STALE && link.status.source[CELL_WDS] == CELL_STALE);
 }
 
@@ -483,15 +715,18 @@ int main(void)
 {
 	assert(cell_start(NULL, outgoing, NULL, LOCAL, FIRST, instances) == -1);
 	assert(cell_start(&link, outgoing, NULL, LOCAL, UINT32_MAX, instances) == -1);
+	ip_settings();
+	settings_errors();
 	map_frames();
 	map_session();
 	card_selection();
 	serving_and_data();
 	messaging_and_voice();
+	call_reports();
 	transactions();
 	field_errors();
 	service_loss();
 	flow_control();
 	cycle();
-	puts("cellular: QRTR, SIM, carrier, registration, WDS, MAP v1, WMS, IMSA and loss tests passed");
+	puts("cellular: QRTR, SIM, carrier, registration, WDS settings, MAP v1, WMS, IMSA, VOICE and loss tests passed");
 }

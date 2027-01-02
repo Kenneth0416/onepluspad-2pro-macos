@@ -37,21 +37,44 @@ static int matches(const struct cell_link *link, const struct cell_map_route *r)
 
 int cell_map_bind(struct cell_link *link, const struct cell_map_route *r)
 {
-	/* libqmi qmi-device.h:862-887. MTU minima: RFC 791 §3.2, RFC 8200 §5. */
-	if (!link || !r || link->map.exclusive || r->generation <= link->map.generation ||
-	    r->exclusive != 1 || r->format != CELL_MAP_PLAIN_V1 || !r->mux_id || r->mux_id > 254 ||
+	if (!link || !r || link->map.exclusive)
+		return -1;
+	struct cell_map_route confirmed = *r;
+
+	if (link->status.source[CELL_WDS_SETTINGS] != CELL_OFFLINE) {
+		const struct cell_ip_settings *ip = cell_wds_current(link, r->generation);
+
+		if (!ip || (r->families && r->families != (uint32_t)ip->family) ||
+		    (r->mtu && r->mtu != ip->mtu))
+			return -1;
+		confirmed.mtu = ip->mtu;
+		confirmed.families = ip->family;
+		r = &confirmed;
+	} else if (r->generation <= link->map.generation) {
+		return -1;
+	}
+	/* libqmi qmi-device.h:862-887. */
+	if (r->exclusive != 1 || r->format != CELL_MAP_PLAIN_V1 || !r->mux_id || r->mux_id > 254 ||
 	    !r->families || (r->families & ~(CELL_MAP_IPV4 | CELL_MAP_IPV6)) ||
-	    r->mtu > UINT16_MAX || r->mtu < (r->families & CELL_MAP_IPV6 ? 1280u : 68u) ||
+	    !cell_map_valid_mtu(r->families, r->mtu) ||
 	    !valid_limit(&r->rx, r->mtu) || !valid_limit(&r->tx, r->mtu) || !matches(link, r))
 		return -1;
 	link->map = *r;
+	link->status.data_families = r->families;
 	return 0;
 }
 
 void cell_map_unbind(struct cell_link *link, uint64_t generation)
 {
-	if (link && link->map.generation == generation)
-		link->map.exclusive = 0;
+	if (!link || link->map.generation != generation)
+		return;
+	link->map.exclusive = 0;
+	link->status.data_families = 0;
+	if (link->waiting[CELL_WDS_SETTINGS] || link->status.source[CELL_WDS_SETTINGS] == CELL_VALID) {
+		link->waiting[CELL_WDS_SETTINGS] = 0;
+		link->status.source[CELL_WDS_SETTINGS] = CELL_STALE;
+		link->settings = (struct cell_ip_settings){ 0 };
+	}
 }
 
 int cell_map_active(const struct cell_link *link, uint64_t generation)

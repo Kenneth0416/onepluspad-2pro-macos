@@ -36,8 +36,15 @@ struct cell_ip_packet {
 	size_t length;
 };
 
-/* Serialize with cell_receive and the endpoint owner. Rebind only after
- * draining the old endpoint and confirming a new route. No session setup. */
+/* RFC 791 §3.2, RFC 8200 §5 and the 16-bit MAP data length. */
+static inline int cell_map_valid_mtu(uint32_t families, uint32_t mtu)
+{
+	return mtu <= UINT16_MAX && mtu >= (families & CELL_MAP_IPV6 ? 1280u : 68u);
+}
+
+/* Serialize with cell_receive. Drain the previous endpoint before rebinding.
+ * Zero families or MTU means use the confirmed WDS value for this generation.
+ * The endpoint, MUX and format always come from the owner. */
 int cell_map_bind(struct cell_link *link, const struct cell_map_route *route);
 void cell_map_unbind(struct cell_link *link, uint64_t generation);
 int cell_map_active(const struct cell_link *link, uint64_t generation);
