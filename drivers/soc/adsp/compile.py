@@ -34,6 +34,6 @@ if os.environ.get('SM8750_MPSS_IPCC') == '1':
     defines.append('SM8750_MPSS_IPCC=1')
     units.extend(cellular / f'Cellular{name}.c' for name in (
         '', 'Control', 'Wda', 'Mux', 'Uplink', 'WDS', 'Glink', 'MpssEdge', 'Map', 'Ipa',
-        'Sms', 'Wms', 'Voice', 'Inbox', 'Service', 'Runtime', 'BSD', 'Interface', 'Host', 'Controller', 'Mailbox', 'Telephony'
+        'Sms', 'Wms', 'Voice', 'Inbox', 'Service', 'Runtime', 'BSD', 'Interface', 'Host', 'Controller', 'Mailbox', 'Telephony', 'Modem'
     ))
 drivers['compile_driver']('ErhaiAdsp', units, includes, defines, descriptor=here / 'ErhaiAdsp.json')

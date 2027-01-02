@@ -78,6 +78,7 @@ int cell_telephony_register(struct cell_controller *c, struct cell_runtime_confi
 			    const struct cell_phone_policy *policy);
 int cell_telephony_unregister(struct cell_controller *c);
 void cell_telephony_check(struct cell_controller *c, uint64_t now);
+int cell_telephony_reconnect(const struct cell_controller *c);
 void cell_telephony_sleep(struct cell_controller *c, int sleeping);
 void cell_telephony_poll(struct cell_controller *c, uint64_t now);
 void cell_telephony_offline(struct cell_controller *c);

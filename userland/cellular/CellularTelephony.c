@@ -375,6 +375,11 @@ static errno_t dispatch(struct cell_runtime *runtime, uint64_t now, uint16_t *ti
 	return 0;
 }
 
+int cell_telephony_reconnect(const struct cell_controller *c)
+{
+	return c && phone.controller == c && phone.owns_data == 1 && !phone.stopped && live(&phone);
+}
+
 void cell_telephony_sleep(struct cell_controller *c, int sleeping)
 {
 	if (!c || phone.controller != c || phone.stopped)
@@ -444,7 +449,7 @@ void cell_telephony_poll(struct cell_controller *c, uint64_t now)
 	if (phone.media && !current_audio(&c->runtime.service))
 		close_audio();
 	const struct cell_uplink *u = &c->runtime.data;
-	if (phone.owns_data && (phone.phase != u->phase || phone.lease != u->generation)) {
+	if (!phone.sleeping && phone.owns_data && (phone.phase != u->phase || phone.lease != u->generation)) {
 		phone.event.id = phone.data;
 		phone.event.state = u->phase;
 		phone.event.token = u->generation;
