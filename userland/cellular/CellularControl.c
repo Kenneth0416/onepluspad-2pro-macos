@@ -192,6 +192,16 @@ void cell_control_receive(struct cell_link *link, unsigned source, const QcomQmi
 
 	if (!a)
 		return;
+	/* A changed call list can recycle the targeted ID before a GLINK intent
+	 * becomes available. Cancel only commands that have not left this host. */
+	if (source == CELL_VOICE && m->type == QCOM_QMI_INDICATION && m->message == 0x2e) {
+		if (!complete) {
+			cell_control_lost(link, source);
+			return;
+		}
+		if (a->queued && a->message >= 0x20 && a->message <= 0x22)
+			finish(c, source, CELL_UNSENT, NULL);
+	}
 	if (reply) {
 		if (!a->sent || m->transaction != a->tid || m->message != a->message)
 			return;
