@@ -23,10 +23,18 @@ HOST_FLAGS := $(FLAGS) -g -O1 -fsanitize=address,undefined -fno-sanitize-recover
 macos:
 	mkdir -p "$(OUT)/macos-$(ARCH)"
 	$(DARWIN_CC) -arch $(ARCH) -mmacosx-version-min=14.0 -isysroot "$(SDKROOT)" \
-		$(FLAGS) -O2 -dynamiclib $(USER_SOURCES) CellularNetwork.c \
+		$(FLAGS) -D_DARWIN_C_SOURCE -O2 -dynamiclib $(USER_SOURCES) CellularNetwork.c CellularAddress.c CellularConfig.c \
 		-framework CoreFoundation -framework SystemConfiguration \
 		-Wl,-dead_strip,-install_name,@rpath/$(NAME) -Wl,-exported_symbol,'_cell_*' \
 		-o "$(OUT)/macos-$(ARCH)/$(NAME)"
+
+# A Darwin libc include tree enables the address adapter in SDK-free builds.
+ifneq ($(strip $(DARWIN_INCLUDES)),)
+USER_UNITS += CellularAddress.o
+$(OUT)/%/CellularAddress.o: CellularAddress.c CellularAddress.h $(HEADERS)
+	mkdir -p "$(@D)"
+	$(DARWIN_CC) -target $*-apple-macos14.0 -O2 $(FLAGS) -D_DARWIN_C_SOURCE $(DARWIN_INCLUDES) -c $< -o "$@"
+endif
 
 # LLVM cross-link against an external Darwin libSystem.tbd. No SDK frameworks.
 cross: $(OUT)/arm64e/libSm8750Cellular.a $(OUT)/arm64/$(NAME)

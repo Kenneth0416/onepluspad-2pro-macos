@@ -16,8 +16,13 @@ static int configured(CFDictionaryRef values, CFStringRef key, CFStringRef bsd_n
 	       CFGetTypeID(array) == CFArrayGetTypeID() && CFArrayGetCount(array) > 0;
 }
 
-static int service_state(CFStringRef service, CFStringRef name, struct cell_network *network)
+int cell_network_service_read(CFStringRef service, CFStringRef name, struct cell_network *network)
 {
+	if (!network)
+		return -1;
+	*network = (struct cell_network){ 0 };
+	if (!service || !name)
+		return -1;
 	CFStringRef v4 = SCDynamicStoreKeyCreateNetworkServiceEntity(NULL, kSCDynamicStoreDomainState,
 								    service, kSCEntNetIPv4);
 	CFStringRef v6 = SCDynamicStoreKeyCreateNetworkServiceEntity(NULL, kSCDynamicStoreDomainState,
@@ -72,7 +77,7 @@ int cell_network_read(CFStringRef bsd_name, struct cell_network *network)
 		if (!matched)
 			goto done;
 	}
-	result = matched ? service_state(matched, bsd_name, network) : 0;
+	result = matched ? cell_network_service_read(matched, bsd_name, network) : 0;
 done:
 	if (services)
 		CFRelease(services);

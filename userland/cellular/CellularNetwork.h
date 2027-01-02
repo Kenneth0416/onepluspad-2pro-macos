@@ -11,6 +11,8 @@ extern "C" {
 
 /* Supply the data driver's BSD interface for the same subscription.
  * Returns -1 on an unavailable or ambiguous system view. */
+/* Temporary state-only sessions have no SCPreferences service. */
+int cell_network_service_read(CFStringRef service, CFStringRef name, struct cell_network *network);
 int cell_network_read(CFStringRef bsd_name, struct cell_network *network);
 enum cell_data cell_macos_data_state(const struct cell_status *status, CFStringRef bsd_name);
 
