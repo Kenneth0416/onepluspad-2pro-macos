@@ -68,7 +68,7 @@ static int distinct(const struct cell_ipa_provider *p, const struct cell_ipa *ip
 			     (uintptr_t)b->descriptors, (uintptr_t)b->packets };
 	uint64_t device[6] = { a->ring_iova, a->pool_iova, b->ring_iova, b->pool_iova };
 	size_t size[6] = { a->ring_bytes, a->pool_bytes, b->ring_bytes, b->pool_bytes };
-	if (p->event_count > 2 || (p->event_count && (!p->credit || !p->read_rp)))
+	if (p->event_count > 2)
 		return 0;
 	for (unsigned k = 0; k < p->event_count; k++) {
 		const struct cell_gsi_events *e = p->events + k;
@@ -91,6 +91,82 @@ static int distinct(const struct cell_ipa_provider *p, const struct cell_ipa *ip
 				return 0;
 	}
 	return 1;
+}
+
+/* SM8750 APPS EE0, GSI 5.5. Register layout from the public OnePlusOSS
+ * d50b305f dataipa hardware definitions (ipa_v3/ipa.c:7768,
+ * gsi/gsihal/gsihal_reg.c:1720-1888,2455 and gsihal_reg_i.h).
+ * ee0 starts at the first AP channel context (gsi-base + 0x14000).
+ * No global registers, channel commands or context writes here. */
+enum { EV_CTX = 0x8000, CH_DB = 0x10000, EV_DB = 0x10800, EE_BYTES = 0x11000 };
+
+static uint64_t pair(volatile uint32_t *reg)
+{
+	uint32_t low = reg[0];
+	return (uint64_t)reg[1] << 32 | low;
+}
+
+static int gsi55_fresh(const struct cell_ipa_provider *p, const struct cell_ipa *i)
+{
+	volatile uint32_t *base = p->ee0;
+	uintptr_t start = (uintptr_t)base;
+	if (!base)
+		return !p->ee0_bytes && p->publish && (!p->event_count || (p->credit && p->read_rp));
+	if (start % 4 || p->ee0_bytes < EE_BYTES || !p->event_count ||
+	    p->publish || p->credit || p->read_rp || !range(start, p->ee0_bytes) ||
+	    overlaps(start, p->ee0_bytes, (uintptr_t)i, sizeof *i) ||
+	    overlaps(start, p->ee0_bytes, (uintptr_t)p, sizeof *p) ||
+	    !cell_ipa_separate(p, (const void *)base, p->ee0_bytes))
+		return 0;
+
+	/* Check both GPI channels and their assigned event rings before
+	 * returning even one credit. The platform has already powered and
+	 * started the pair and must exclude concurrent owners until stop. */
+	for (unsigned k = 0; k < 2; k++) {
+		const struct cell_gsi_queue *q = k ? &p->rx : &p->tx;
+		const struct cell_gsi_events *e = &p->events[k && p->event_count == 2];
+		volatile uint32_t *r = base + q->channel * (0x80 / 4);
+		uint32_t identity = (CELL_GSI_ELEMENT << 24) | (2u << 20) |
+				    ((uint32_t)q->channel << 12) | (k ? 0 : 0x80) | 2u;
+		if (r[0] != identity || r[1] != ((uint32_t)e->id << 24 | (uint32_t)q->ring_bytes) ||
+		    pair(r + 2) != q->ring_iova || pair(r + 4) != q->ring_iova || pair(r + 6) != q->ring_iova)
+			return 0;
+	}
+	for (unsigned k = 0; k < p->event_count; k++) {
+		const struct cell_gsi_events *e = &p->events[k];
+		volatile uint32_t *r = base + EV_CTX / 4 + e->id * (0x80 / 4);
+		uint32_t identity = (CELL_GSI_ELEMENT << 24) | (1u << 20) | (uint32_t)e->id << 8 | 2u;
+		/* MSI or line interrupts are both valid, but only for APPS EE0. */
+		if ((r[0] & ~0x80u) != identity || (r[1] & 0xffffffu) != e->bytes ||
+		    pair(r + 2) != e->iova || pair(r + 4) != e->iova || pair(r + 6) != e->iova)
+			return 0;
+	}
+	return 1;
+}
+
+static int read_event_pointer(const struct cell_ipa_provider *p, const struct cell_gsi_events *e, uint64_t *rp)
+{
+	if (!p->ee0)
+		return p->read_rp(p->owner, p->generation, e->id, rp);
+	/* The aligned ring cannot cross a 4 GiB boundary. Reject a changed
+	 * high word instead of accepting an RP from a new context. */
+	volatile uint32_t *reg = p->ee0 + EV_CTX / 4 + e->id * (0x80 / 4) + 4;
+	*rp = pair(reg);
+	return (*rp >> 32) != (e->iova >> 32);
+}
+
+static void doorbell(volatile uint32_t *base, unsigned bank, uint8_t id, uint64_t wp, int prime)
+{
+	volatile uint32_t *reg = base + bank / 4 + 2u * id;
+	if (prime) {
+		reg[1] = (uint32_t)(wp >> 32);
+#if defined(__aarch64__) && defined(KERNEL)
+		__asm__ volatile("dmb oshst" ::: "memory");
+#else
+		__atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
+	}
+	reg[0] = (uint32_t)wp;
 }
 
 static unsigned advance(const struct cell_gsi_queue *q, unsigned slot)
@@ -137,9 +213,15 @@ static int publish(struct cell_ipa *i, const struct cell_gsi_queue *q, unsigned 
 #else
 	__atomic_thread_fence(__ATOMIC_RELEASE);
 #endif
-	if (i->hw.leased(i->hw.owner, gen) == 1 &&
-	    !i->hw.publish(i->hw.owner, gen, q->channel, (uint32_t)(q->ring_iova + slot * CELL_GSI_ELEMENT)))
-		return 0;
+	if (i->hw.leased(i->hw.owner, gen) == 1) {
+		uint64_t wp = q->ring_iova + slot * CELL_GSI_ELEMENT;
+		if (i->hw.ee0) {
+			doorbell(i->hw.ee0, CH_DB, q->channel, wp, 1);
+			return 0;
+		}
+		if (!i->hw.publish(i->hw.owner, gen, q->channel, (uint32_t)wp))
+			return 0;
+	}
 	cell_ipa_stop(i, gen);
 	return -1;
 }
@@ -155,8 +237,13 @@ static int grant_event(const struct cell_ipa_provider *p, unsigned k, size_t off
 #else
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 #endif
-	return p->leased(p->owner, p->generation) != 1 ||
-	       p->credit(p->owner, p->generation, e->id, e->iova + offset, prime);
+	if (p->leased(p->owner, p->generation) != 1)
+		return -1;
+	if (p->ee0) {
+		doorbell(p->ee0, EV_DB, e->id, e->iova + offset, prime);
+		return 0;
+	}
+	return p->credit(p->owner, p->generation, e->id, e->iova + offset, prime);
 }
 
 static int prime_events(const struct cell_ipa_provider *p)
@@ -165,7 +252,7 @@ static int prime_events(const struct cell_ipa_provider *p)
 		const struct cell_gsi_events *e = p->events + k;
 		uint64_t rp = 0;
 		if (p->leased(p->owner, p->generation) != 1 ||
-		    p->read_rp(p->owner, p->generation, e->id, &rp) || rp != e->iova)
+		    read_event_pointer(p, e, &rp) || rp != e->iova)
 			return -1;
 	}
 	for (unsigned k = 0; k < p->event_count; k++) {
@@ -181,7 +268,7 @@ int cell_ipa_bind(struct cell_ipa *i, struct cell_link *link, const struct cell_
 		  void *consumer, cell_ipa_input_fn input)
 {
 	if (!i || i->running || !link || !p || !p->owner || p->generation <= i->hw.generation ||
-	    !consumer || !input || !p->leased || !p->publish || !p->stop || !p->event_type ||
+	    !consumer || !input || !p->leased || !p->stop || !p->event_type ||
 	    p->event_type == GSI_GCI || p->tx.channel == p->rx.channel ||
 	    !cell_map_active(link, p->generation) || !link->wda || !link->wda->bound ||
 	    !cell_wda_matches_format(link->wda, link->map.format) || link->wda->link != link ||
@@ -199,7 +286,8 @@ int cell_ipa_bind(struct cell_ipa *i, struct cell_link *link, const struct cell_
 	}
 	if (needed > UINT16_MAX || !valid(&p->rx, (size_t)needed) || !valid(&p->tx, link->map.tx.bytes) ||
 	    !distinct(p, i) || !cell_ipa_separate(p, link, sizeof *link) ||
-	    !cell_ipa_separate(p, p, sizeof *p) || p->leased(p->owner, p->generation) != 1)
+	    !cell_ipa_separate(p, p, sizeof *p) || p->leased(p->owner, p->generation) != 1 ||
+	    !gsi55_fresh(p, i))
 		return -1;
 	*i = (struct cell_ipa){ .hw = *p, .link = link, .consumer = consumer, .input = input, .running = 1 };
 	if (prime_events(&i->hw)) {
@@ -329,7 +417,7 @@ enum cell_ipa_result cell_ipa_poll(struct cell_ipa *i, uint64_t gen, unsigned bu
 		i->next_ring = (k + 1) % p->event_count;
 		const struct cell_gsi_events *e = p->events + k;
 		uint64_t rp = 0;
-		if (p->leased(p->owner, gen) != 1 || p->read_rp(p->owner, gen, e->id, &rp) ||
+		if (p->leased(p->owner, gen) != 1 || read_event_pointer(p, e, &rp) ||
 		    rp < e->iova || rp - e->iova >= e->bytes || rp % CELL_GSI_ELEMENT)
 			return fault(i);
 		size_t at = i->event_offset[k];

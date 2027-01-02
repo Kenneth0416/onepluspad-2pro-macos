@@ -68,6 +68,17 @@ static int credit(void *owner, uint64_t gen, uint8_t id, uint64_t wp, int prime)
 	return 0;
 }
 
+/* The APPS register bank is ordinary test memory, never a physical map. */
+static uint32_t ee0[0x11000 / 4];
+static void context(unsigned offset, uint32_t flags, uint32_t size, uint64_t iova)
+{
+	uint32_t *r = ee0 + offset / 4;
+	r[0] = flags;
+	r[1] = size;
+	r[2] = r[4] = r[6] = (uint32_t)iova;
+	r[3] = r[5] = r[7] = (uint32_t)(iova >> 32);
+}
+
 void exercise_ipa(struct cell_link *link, uint64_t generation)
 {
 	struct cell_ipa_provider hw = {
@@ -149,4 +160,43 @@ void exercise_ipa(struct cell_link *link, uint64_t generation)
 	rp++;
 	assert(cell_ipa_poll(&polled, epoch, 2, &done) == CELL_IPA_ERROR && !done);
 	assert(stopped == 2 && !polled.running && credits == 5);
+
+	struct cell_ipa direct = { 0 };
+	hw.tx.ring_iova |= UINT64_C(1) << 32;
+	hw.rx.ring_iova |= UINT64_C(2) << 32;
+	hw.events[0].iova |= UINT64_C(3) << 32;
+	context(0x180, 0x10203082, 0x07000040, hw.tx.ring_iova);
+	context(0x200, 0x10204002, 0x07000040, hw.rx.ring_iova);
+	context(0x8380, 0x10100782, 64, hw.events[0].iova);
+	uint32_t *tdb = ee0 + 0x10018 / 4, *rdb = ee0 + 0x10020 / 4, *edb = ee0 + 0x10838 / 4;
+	hw.ee0 = ee0;
+	hw.ee0_bytes = sizeof ee0;
+	assert(cell_ipa_bind(&direct, link, &hw, link, consume) < 0); /* mixed accessors */
+	hw.credit = NULL;
+	hw.read_rp = NULL;
+	hw.publish = NULL;
+	hw.ee0_bytes--;
+	assert(cell_ipa_bind(&direct, link, &hw, link, consume) < 0);
+	hw.ee0_bytes++;
+	ee0[0x184 / 4] ^= 1u << 24; /* different completion owner */
+	assert(cell_ipa_bind(&direct, link, &hw, link, consume) < 0);
+	ee0[0x184 / 4] ^= 1u << 24;
+	ee0[0x8398 / 4] += 16; /* already primed */
+	assert(cell_ipa_bind(&direct, link, &hw, link, consume) < 0);
+	ee0[0x8398 / 4] -= 16;
+	assert(!rdb[0] && !edb[0] && !tdb[0]);
+	assert(!cell_ipa_bind(&direct, link, &hw, link, consume));
+	assert(rdb[0] == 0x2030 && rdb[1] == 2 && edb[0] == 0x3030 && edb[1] == 3);
+	assert(cell_ipa_submit(&direct, epoch, map, n) == CELL_IPA_OK);
+	assert(tdb[0] == 0x1010 && tdb[1] == 1);
+	events[1] = 0x10;
+	events[4] = 1;
+	events[11] = 2;
+	events[14] = 0x22;
+	events[15] = 3;
+	ee0[0x8390 / 4] += 16;
+	assert(cell_ipa_poll(&direct, epoch, 2, &done) == CELL_IPA_OK && done == 1);
+	assert(edb[0] == 0x3000 && edb[1] == 3 && direct.tx.done == 1);
+	ee0[0x8394 / 4]++;
+	assert(cell_ipa_poll(&direct, epoch, 1, &done) == CELL_IPA_ERROR && !done && stopped == 3);
 }

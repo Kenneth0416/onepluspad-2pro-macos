@@ -50,6 +50,12 @@ struct cell_ipa_provider {
 	uint8_t event_count;
 	int (*read_rp)(void *owner, uint64_t generation, uint8_t id, uint64_t *rp);
 	int (*credit)(void *owner, uint64_t generation, uint8_t id, uint64_t wp, int prime);
+	/* Exclusive alternative to publish/read_rp/credit. GSI 5.5 only.
+	 * Kernel-mapped Device memory at gsi-base + 0x14000, at least
+	 * 0x11000 bytes, APPS EE0. Never supplied by a user client. The
+	 * platform still owns IRQ delivery, power, DMA and lease teardown. */
+	volatile uint32_t *ee0;
+	size_t ee0_bytes;
 };
 
 typedef int (*cell_ipa_input_fn)(void *owner, uint64_t generation, const uint8_t *map, size_t length);
