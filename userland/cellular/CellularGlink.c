@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "CellularGlink.h"
+#include "CellularControl.h"
 
 /* Public QRTR v1 header words, as written by QcomQrtr.c emit(). */
 enum { VERSION, TYPE, FROM_NODE, FROM_PORT, CONFIRM, PAYLOAD, TO_NODE, TO_PORT };
@@ -26,9 +27,17 @@ static int enqueue(void *context, const uint8_t *frame, uint32_t n)
 	struct cell_mpss *m = context;
 	struct cell_mpss_frame *slot;
 
-	if (n < QCOM_QRTR_HEADER || n > sizeof m->hello.bytes)
+	if (n < QCOM_QRTR_HEADER)
 		return -1;
 	uint32_t type = word(frame, TYPE);
+	if (type == QCOM_QRTR_DATA && m->link.control) {
+		unsigned source = word(frame, FROM_PORT) - m->route.first_port;
+		int queued = cell_control_enqueue(&m->link, source, frame, n);
+		if (queued)
+			return queued < 0 ? -1 : 0;
+	}
+	if (n > sizeof m->hello.bytes)
+		return -1;
 	if (type == QCOM_QRTR_HELLO) {
 		slot = &m->hello;
 	} else {
@@ -84,6 +93,8 @@ static void state(void *context, QcomGlinkChannel *channel, int up)
 	offline(m);
 	if (up && !cell_start(&m->link, enqueue, m, m->route.node, m->route.first_port, m->route.instances)) {
 		m->link.serial = m->serial;
+		if (m->control)
+			cell_control_attach(&m->link, m->control);
 		m->link.map.generation = m->map_generation;
 		if (m->use_settings)
 			m->link.status.source[CELL_WDS_SETTINGS] = CELL_STALE;
@@ -144,6 +155,14 @@ int cell_mpss_bind(struct cell_mpss *m, QcomGlink *edge, const struct cell_mpss_
 	return 0;
 }
 
+int cell_mpss_control(struct cell_mpss *m, struct cell_control *control)
+{
+	if (!m || !m->channel || m->channel->up || !control || m->control)
+		return -1;
+	m->control = control;
+	return 0;
+}
+
 int cell_mpss_watch_voice(struct cell_mpss *m, uint32_t instance)
 {
 	if (!m || !m->channel || m->channel->up || m->watch_voice ||
@@ -200,6 +219,24 @@ enum cell_mpss_state cell_mpss_drain(struct cell_mpss *m)
 			}
 			rc = transmit(m, slot);
 		}
+	for (unsigned i = 0; m->link.control && rc == CELL_MPSS_READY && i < m->link.ports; i++) {
+		struct cell_action *a = cell_action_for(m->link.control, i);
+		if (!a || !a->queued)
+			continue;
+		if (word(a->frame, TO_NODE) != m->link.router.remote_node ||
+		    word(a->frame, TO_PORT) != m->link.remote[i]) {
+			cell_control_lost(&m->link, i);
+			continue;
+		}
+		int sent = qcom_glink_send(m->edge, m->channel, a->frame, a->queued);
+		if (sent == QcomGlinkAgain)
+			return CELL_MPSS_BLOCKED;
+		if (sent != QcomGlinkOk) {
+			offline(m);
+			return CELL_MPSS_ERROR;
+		}
+		cell_control_sent(a);
+	}
 	return rc;
 }
 
@@ -210,6 +247,7 @@ void cell_mpss_end(struct cell_mpss *m)
 		m->channel->client = (QcomGlinkClient){ 0 };
 		m->channel->context = NULL;
 		m->watch_voice = 0;
+		m->control = NULL;
 		m->use_settings = 0;
 		m->voice_instance = 0;
 		m->channel = NULL;

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "Cellular.h"
+#include "CellularControl.h"
 
 /* libqmi 1cad4859 qmi-enums.h:106–138 and the service definitions
  * listed in README.md. Only Current Settings carries a filter TLV. */
@@ -94,6 +95,8 @@ static int serving(const QcomQmiMessage *m, const uint8_t *v, uint32_t n, struct
 		return 0;
 	if (v[0] <= REG_UNKNOWN)
 		now.registration = (enum cell_registration)v[0];
+	if (v[1] <= PS_DETACHED)
+		now.circuit = (enum cell_attach)v[1];
 	if (v[2] <= PS_DETACHED)
 		now.packet = (enum cell_attach)v[2];
 	for (unsigned i = 5; i < n; i++)
@@ -306,6 +309,8 @@ static void invalidate(struct cell_link *link, unsigned source)
 	for (unsigned i = CELL_NAS; i < CELL_STATUS_COUNT; i++) {
 		if (source != CELL_UIM && !(source == CELL_NAS && i == CELL_WDS))
 			continue;
+		if (source == CELL_UIM && link->control && i < link->ports)
+			cell_control_lost(link, i);
 		if (link->status.source[i] == CELL_VALID || link->waiting[i])
 			clear_source(link, i, CELL_STALE);
 	}
@@ -326,6 +331,8 @@ static void receive(void *context, QcomQrtr *router, uint32_t port, uint32_t nod
 	    qcom_qmi_parse(data, length, &m))
 		return;
 	int reply = m.type == QCOM_QMI_RESPONSE;
+	if (link->control)
+		cell_control_receive(link, i, &m, complete(&m, length));
 	if (i == CELL_WDS && reply && m.message == messages[CELL_WDS_SETTINGS].request)
 		i = CELL_WDS_SETTINGS;
 	if (i == CELL_IMSA && link->remote[CELL_IMS_REG] &&
@@ -399,10 +406,11 @@ static int query(struct cell_link *link, enum cell_source i)
 	uint16_t other = i == CELL_IMSA ? link->waiting[CELL_IMS_REG] :
 			 i == CELL_IMS_REG ? link->waiting[CELL_IMSA] : 0;
 
+	struct cell_action *action = cell_action_for(link->control, i);
 	clear_source(link, i, CELL_PENDING);
 	do {
 		link->serial++;
-	} while (!link->serial || link->serial == other);
+	} while (!link->serial || link->serial == other || (action && action->tid == link->serial));
 	link->waiting[i] = link->serial;
 	/* qmi-enums-wds.h:1439-1450: DNS, address, gateway, MTU and IP family. */
 	unsigned size = i == CELL_WDS_SETTINGS ? CELL_WDS_FILTER_BYTES : 0;
@@ -523,6 +531,8 @@ int cell_receive(struct cell_link *link, const uint8_t *frame, uint32_t length)
 
 		if (link->remote[i] == server)
 			continue;
+		if (link->remote[i] && link->control)
+			cell_control_lost(link, i);
 		if (link->remote[i])
 			invalidate(link, i);
 		clear_source(link, i, server && i == CELL_VOICE ? CELL_PENDING : CELL_OFFLINE);
@@ -545,6 +555,10 @@ int cell_flush(struct cell_link *link)
 void cell_stop(struct cell_link *link)
 {
 	if (link) {
+		if (link->control)
+			for (unsigned i = 0; i < link->ports; i++)
+				if (link->remote[i])
+					cell_control_lost(link, i);
 		cell_map_unbind(link, link->map.generation);
 		*link = (struct cell_link){ 0 };
 	}

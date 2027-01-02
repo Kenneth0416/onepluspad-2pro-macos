@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Real GLINK FIFO consumer and QRTR endpoints, with in-memory test vectors. */
 #include "CellularGlink.h"
+#include "CellularControl.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -66,6 +67,59 @@ static const uint8_t *outgoing(unsigned type)
 	assert(before < th && tx[before] == QCOM_GLINK_TX_DATA && tx[before + 16 + 4] == type);
 	tt = th;
 	return tx + before + 16;
+}
+
+static struct cell_control ctrl;
+static unsigned events[CELL_UNCERTAIN + 1];
+
+static void event(void *context, enum cell_source source, enum cell_control_event result,
+		  const QcomQmiMessage *message)
+{
+	assert(context == &client && message);
+	assert(source == CELL_WMS || source == CELL_VOICE || source == CELL_NAS);
+	events[result]++;
+}
+
+static void controls(QcomQrtr *peer)
+{
+	struct cell_link *l = &client.link;
+	uint16_t tid = cell_signal_request(l);
+	uint8_t signal[] = { 2, tid, tid >> 8, 0x4f, 0, 28, 0,
+		2, 4, 0, 0, 0, 0, 0, 0x14, 6, 0, 188, 244, 152, 255, 130, 0,
+		0x17, 4, 0, 150, 255, 128, 0, 0x18, 2, 0, 244, 255 };
+	unsigned port = route.first_port + CELL_NAS;
+
+	assert(tid && ctrl.signal_state == CELL_PENDING);
+	assert(!qcom_qrtr_send_data(peer, SERVER + 4, route.node, port, signal, sizeof signal));
+	assert(ctrl.signal_state == CELL_PENDING); /* not transmitted yet */
+	command(QCOM_GLINK_RX_DONE_W_REUSE, RCID, INTENT, NULL, 0);
+	assert(outgoing(QCOM_QRTR_DATA)[QCOM_QRTR_HEADER + 3] == 0x4f);
+	assert(!qcom_qrtr_send_data(peer, SERVER + 4, route.node, port, signal, sizeof signal));
+	assert(ctrl.signal_state == CELL_VALID && ctrl.signal.lte_rsrp == -104);
+	assert(ctrl.signal.nr && ctrl.signal.nr_rsrp == -106 && ctrl.signal.nr_quality == -12);
+	assert(cell_control_submit(l, CELL_NAS, tid, 0x4f, NULL, 0) < 0);
+	assert(!qcom_qrtr_add_service(peer, 5, route.instances[CELL_WMS], SERVER + 5, NULL, NULL));
+	cell_expire(l, CELL_WMS, l->waiting[CELL_WMS]);
+	uint8_t body[CELL_ACTION_BODY] = { 1, CELL_ACTION_BODY - 3 };
+	struct cell_action *a = cell_action_for(&ctrl, CELL_WMS);
+	tid = cell_control_next(l, CELL_WMS);
+	assert(!cell_control_submit(l, CELL_WMS, tid, 0x20, body, sizeof body));
+	assert(a->queued && !a->sent && cell_mpss_drain(&client) == CELL_MPSS_BLOCKED);
+	cell_control_expire(l, CELL_WMS, tid);
+	assert(!a->queued && events[CELL_UNSENT] == 1);
+	tid = cell_control_next(l, CELL_WMS);
+	assert(!cell_control_submit(l, CELL_WMS, tid, 0x20, body, sizeof body));
+	uint8_t descriptor[8];
+	put(descriptor, 256);
+	put(descriptor + 4, INTENT + 1);
+	command(QCOM_GLINK_INTENT, RCID, 1, descriptor, sizeof descriptor);
+	const uint8_t *sent = outgoing(QCOM_QRTR_DATA) + QCOM_QRTR_HEADER;
+	assert(a->sent && !a->queued && sent[1] == (uint8_t)tid && sent[5] == sizeof body);
+	assert(!memcmp(sent + QCOM_QMI_HEADER, body, sizeof body));
+	for (unsigned i = 0; i < sizeof a->frame; i++)
+		assert(!a->frame[i]);
+	cell_control_expire(l, CELL_WMS, tid);
+	assert(events[CELL_UNCERTAIN] == 1 && !a->tid);
 }
 
 static void connect_peer(QcomQrtr *peer)
@@ -134,6 +188,9 @@ int main(void)
 	assert(!cell_mpss_bind(&client, &edge, &route, storage, sizeof storage, 2));
 	assert(cell_mpss_bind(&other, &edge, &route, storage, sizeof storage, 2) < 0);
 	assert(cell_mpss_drain(&client) == CELL_MPSS_DOWN);
+	ctrl.notify = event;
+	ctrl.context = &client;
+	assert(!cell_mpss_control(&client, &ctrl));
 	assert(!cell_mpss_watch_voice(&client, 0x107));
 	assert(cell_mpss_watch_voice(&client, 0x107) < 0);
 	command(QCOM_GLINK_VERSION_ACK, 1, QCOM_GLINK_FEATURE_INTENT_REUSE, NULL, 0);
@@ -168,6 +225,7 @@ int main(void)
 	assert(!client.query[CELL_WDS].length && client.link.status.source[CELL_WDS] == CELL_EXPIRED);
 
 	current_ip(&peer);
+	controls(&peer);
 
 	/* One IMSA port, two snapshots, only one remote intent at a time. */
 	assert(!qcom_qrtr_add_service(&peer, 33, route.instances[CELL_IMSA], SERVER + 1, NULL, NULL));

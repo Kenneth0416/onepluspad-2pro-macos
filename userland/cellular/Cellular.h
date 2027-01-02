@@ -33,7 +33,7 @@ enum cell_radio {
 
 struct cell_serving {
 	enum cell_registration registration;
-	enum cell_attach packet;
+	enum cell_attach packet, circuit;
 	uint32_t radios;
 	uint16_t mcc, mnc;
 	uint8_t has_plmn, mnc_digits; /* 0 digits means the width was not reported. */
@@ -107,6 +107,7 @@ struct cell_link {
 	struct cell_map_route map;
 	struct cell_ip_settings settings;
 	struct cell_map_sink *sink;
+	struct cell_control *control;
 };
 
 int cell_start(struct cell_link *link, QcomQrtrSend queue, void *context,
