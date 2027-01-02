@@ -54,11 +54,15 @@ $(OUT)/kernel/%/libSm8750CellularMPSS.a: $(SOURCES) $(HEADERS)
 # Optional raw-IP provider. XNU marks the network extension KPIs deprecated.
 bsd: $(OUT)/kernel/$(ARCH)/libSm8750CellularBSD.a
 
-$(OUT)/kernel/%/libSm8750CellularBSD.a: $(OUT)/kernel/%/libSm8750CellularMPSS.a CellularBSD.c CellularBSD.h
+$(OUT)/kernel/%/libSm8750CellularBSD.a: $(OUT)/kernel/%/libSm8750CellularMPSS.a CellularBSD.c CellularBSD.h CellularInterface.c CellularInterface.h
 	$(DARWIN_CC) -target $*-apple-macos26.0 -ffreestanding -DKERNEL -O2 $(FLAGS) \
 		-fblocks -Wframe-larger-than=2048 -Wno-deprecated-declarations $(KERNEL_CPPFLAGS) \
 		-c CellularBSD.c -o "$(@D)/CellularBSD.o"
-	$(DARWIN_AR) --format=darwin rcsD "$@" $(addprefix $(@D)/,$(UNITS)) "$(@D)/CellularBSD.o"
+	$(DARWIN_CC) -target $*-apple-macos26.0 -ffreestanding -DKERNEL -O2 $(FLAGS) \
+		-fblocks -Wframe-larger-than=2048 -Wno-deprecated-declarations $(KERNEL_CPPFLAGS) \
+		-c CellularInterface.c -o "$(@D)/CellularInterface.o"
+	$(DARWIN_AR) --format=darwin rcsD "$@" $(addprefix $(@D)/,$(UNITS)) \
+		"$(@D)/CellularBSD.o" "$(@D)/CellularInterface.o"
 
 # Use the provider's public kernel headers and generated IIG includes.
 iokit: $(OUT)/kernel/$(ARCH)/libSm8750CellularIOKit.a
