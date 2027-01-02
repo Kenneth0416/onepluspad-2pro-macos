@@ -222,64 +222,107 @@ static size_t unpack(const uint8_t *ud, unsigned header, unsigned dcs, uint16_t 
 	return n;
 }
 
+struct segment {
+	size_t units;
+	unsigned start, header, dcs, count, seq;
+};
+
+/* TS 23.040 §9.2.2.1. Numeric origin, ordinary PID, GSM or UCS-2.
+ * The sender and timestamp remain in the caller's TPDU. */
+static int inspect(const struct cell_sms_tpdu *in, struct segment *part)
+{
+	const uint8_t *p = in->data;
+	size_t n = in->length;
+
+	if (n < 3 || n > sizeof in->data || (p[0] & 0x13) || !p[1] || p[1] > 15)
+		return 0;
+	unsigned address = 2 + (p[1] + 1) / 2, offset = 11 + address;
+	if (n <= offset || !numeric_origin(p + 1) || p[1 + address] ||
+	    (p[2 + address] != GSM && p[2 + address] != UCS2))
+		return 0;
+	const uint8_t *ud = p + offset;
+	unsigned bytes = ud[-1], h = (p[0] & UDHI) ? 1u + ud[0] : 0;
+	unsigned dcs = p[2 + address], count = 1, seq = 1;
+
+	if (dcs == GSM)
+		bytes = (bytes * 7 + 7) / 8;
+	if (bytes > UD_MAX || bytes <= h || n != offset + bytes)
+		return 0;
+	if (h) {
+		if ((h != 6 && h != 7) || ud[1] != (h == 6 ? 0 : 8) || ud[2] != h - 3)
+			return 0;
+		count = ud[h - 2];
+		seq = ud[h - 1];
+		if (!seq || seq > count)
+			return 0;
+	}
+	*part = (struct segment){ unpack(ud, h, dcs, NULL), offset, h, dcs, count, seq };
+	return part->units != 0;
+}
+
+static int same_group(const struct cell_sms_tpdu *first, const struct segment *a,
+		      const struct cell_sms_tpdu *next, const struct segment *b)
+{
+	/* Compare origin, PID, DCS and the entire concat header except sequence. */
+	return a->start == b->start && a->header == b->header &&
+	       !__builtin_memcmp(first->data + 1, next->data + 1, a->start - 9) &&
+	       (!a->header || !__builtin_memcmp(first->data + a->start, next->data + b->start, a->header - 1));
+}
+
+int cell_sms_part(const struct cell_sms_tpdu *part, uint8_t *count, uint8_t *sequence)
+{
+	struct segment s;
+	if (!part || !count || !sequence || !inspect(part, &s))
+		return 0;
+	*count = (uint8_t)s.count;
+	*sequence = (uint8_t)s.seq;
+	return 1;
+}
+
+enum cell_sms_collect_result cell_sms_collect(struct cell_sms_tpdu *parts, size_t *used,
+					      size_t capacity, const struct cell_sms_tpdu *part)
+{
+	struct segment s, prior;
+	if (!parts || !used || !part || !inspect(part, &s) || s.count > capacity || *used > s.count)
+		return CELL_SMS_REJECTED;
+	for (size_t i = 0; i < *used; i++) {
+		if (!inspect(parts + i, &prior) || !same_group(parts + i, &prior, part, &s))
+			return CELL_SMS_REJECTED;
+		if (prior.seq == s.seq)
+			return parts[i].length == part->length &&
+			       !__builtin_memcmp(parts[i].data, part->data, part->length) ?
+			       CELL_SMS_DUPLICATE : CELL_SMS_REJECTED;
+	}
+	if (*used == s.count)
+		return CELL_SMS_REJECTED;
+	parts[(*used)++] = *part;
+	return *used == s.count ? CELL_SMS_COMPLETE : CELL_SMS_PART;
+}
+
 size_t cell_sms_decode(const struct cell_sms_tpdu *in, size_t count,
 		       uint16_t *text, size_t capacity)
 {
 	uint8_t order[PARTS] = { 0 };
-	unsigned start = 0, header = 0, dcs = 0;
+	struct segment first = { 0 };
 	size_t units = 0;
 
 	if (!in || !count || count > PARTS || (!text && capacity))
 		return 0;
-	/* TS 23.040 §9.2.2.1. Skip the seven timestamp octets; compare the
-	 * numeric origin in place. Only plain PID 0, DCS 0/8 and concat UDH. */
 	for (size_t i = 0; i < count; i++) {
-		const uint8_t *p = in[i].data;
-		size_t n = in[i].length;
-
-		if (n < 3 || n > sizeof in[i].data || (p[0] & 0x13) || !p[1] || p[1] > 15)
+		struct segment s;
+		if (!inspect(in + i, &s) || s.count != count || order[s.seq - 1] ||
+		    (i && !same_group(in, &first, in + i, &s)))
 			return 0;
-		unsigned address = 2 + (p[1] + 1) / 2, offset = 11 + address;
-
-		if (n <= offset || !numeric_origin(p + 1) || p[1 + address] ||
-		    (p[2 + address] != GSM && p[2 + address] != UCS2))
-			return 0;
-		const uint8_t *ud = p + offset;
-		unsigned bytes = ud[-1], h = (p[0] & UDHI) ? 1u + ud[0] : 0, seq = 1;
-
-		dcs = p[2 + address];
-		if (dcs == GSM)
-			bytes = (bytes * 7 + 7) / 8;
-		if (bytes > UD_MAX || bytes <= h || n != offset + bytes)
-			return 0;
-		if (h) {
-			if ((h != 6 && h != 7) || ud[1] != (h == 6 ? 0 : 8) ||
-			    ud[2] != h - 3 || ud[h - 2] != count)
-				return 0;
-			seq = ud[h - 1];
-		} else if (count != 1) {
-			return 0;
-		}
-		if (!seq || seq > count || order[seq - 1])
-			return 0;
-		if (i && (start != offset || header != h ||
-			  __builtin_memcmp(in[0].data + 1, p + 1, address + 2) ||
-			  (h && __builtin_memcmp(in[0].data + start, ud, h - 1))))
-			return 0;
-		size_t chars = unpack(ud, h, dcs, NULL);
-
-		if (!chars)
-			return 0;
-		units += chars;
-		order[seq - 1] = (uint8_t)(i + 1);
-		start = offset;
-		header = h;
+		if (!i)
+			first = s;
+		units += s.units;
+		order[s.seq - 1] = (uint8_t)(i + 1);
 	}
 	if (text) {
 		if (units > capacity || !separate(in, count, text, units))
 			return 0;
 		for (size_t i = 0; i < count; i++)
-			text += unpack(in[order[i] - 1].data + start, header, dcs, text);
+			text += unpack(in[order[i] - 1].data + first.start, first.header, first.dcs, text);
 	}
 	return units;
 }
