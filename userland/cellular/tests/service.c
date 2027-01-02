@@ -12,6 +12,12 @@ static QcomQrtr peer;
 static uint8_t wire[512];
 static uint32_t bytes, received;
 static uint64_t ticket, seconds = 1735689600ULL;
+static int granted = 1;
+static int active(void *owner)
+{
+	assert(owner == &service);
+	return granted;
+}
 enum { LOCAL = 7, PEER = 9, FIRST = 60, SMS = 81, VOICE = 82 };
 
 static int output(void *ctx, const uint8_t *frame, uint32_t n)
@@ -117,7 +123,7 @@ static void subscriptions(void)
 int main(void)
 {
 	const uint32_t ids[CELL_SOURCES] = { 1, 2, 3, 4, 5 };
-	struct cell_consumer c = { &service, ack, 2, change, accept, delivery };
+	struct cell_consumer c = { &service, ack, 2, change, accept, delivery, active };
 	assert(!cell_start(&link, output, NULL, LOCAL, FIRST, ids));
 	assert(!cell_watch_voice(&link, 6));
 	assert(!cell_service_open(&service, &link, NULL, &c));
@@ -235,6 +241,9 @@ int main(void)
 	raw[17] = 2; /* mobile originated */
 	assert(!qcom_qrtr_send_data(&peer, SMS, LOCAL, FIRST + CELL_WMS, raw, sizeof raw));
 	assert(last.sms == CELL_WMS_INVALID && received == 5 && !service.count);
+	granted = 0;
+	assert(!cell_service_calls(&service) && !cell_service_send(&service, &to, text, 1, segments, 2, 1));
+	granted = 1;
 	assert(cell_service_calls(&service));
 	cell_service_close(&service);
 	assert(!link.control && !service.link && !memcmp(segments, empty, sizeof empty));

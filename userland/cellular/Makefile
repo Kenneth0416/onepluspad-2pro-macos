@@ -6,7 +6,7 @@ SOURCES := Cellular.c CellularControl.c CellularWda.c CellularMux.c CellularUpli
 UNITS := $(notdir $(SOURCES:.c=.o))
 SERVICE_SOURCES := CellularSms.c CellularWms.c CellularVoice.c CellularInbox.c CellularService.c CellularRuntime.c
 USER_SOURCES := $(SOURCES) $(SERVICE_SOURCES)
-BSD_SOURCES := CellularBSD.c CellularInterface.c CellularHost.c CellularController.c CellularMailbox.c
+BSD_SOURCES := CellularBSD.c CellularInterface.c CellularHost.c CellularController.c CellularMailbox.c CellularTelephony.c
 BSD_HEADERS := $(BSD_SOURCES:.c=.h) CellularIpa.h
 PROVIDER_SOURCES := $(USER_SOURCES) CellularIpa.c $(BSD_SOURCES)
 PROVIDER_UNITS := $(notdir $(PROVIDER_SOURCES:.c=.o))
@@ -30,7 +30,7 @@ HOST_FLAGS := $(FLAGS) -g -O1 -fsanitize=address,undefined -fno-sanitize-recover
 macos:
 	mkdir -p "$(OUT)/macos-$(ARCH)"
 	$(DARWIN_CC) -arch $(ARCH) -mmacosx-version-min=14.0 -isysroot "$(SDKROOT)" \
-		$(FLAGS) -D_DARWIN_C_SOURCE -fblocks -O2 -dynamiclib $(USER_SOURCES) CellularNetwork.c CellularAddress.c CellularConfig.c \
+		$(FLAGS) -D_DARWIN_C_SOURCE -fblocks -O2 -dynamiclib $(USER_SOURCES) CellularNetwork.c CellularAddress.c CellularConfig.c CellularClient.c \
 		-framework CoreFoundation -framework SystemConfiguration \
 		-Wl,-dead_strip,-install_name,@rpath/$(NAME) -Wl,-exported_symbol,'_cell_*' \
 		-o "$(OUT)/macos-$(ARCH)/$(NAME)"
@@ -43,7 +43,10 @@ macos:
 
 # A Darwin libc include tree enables the address adapter in SDK-free builds.
 ifneq ($(strip $(DARWIN_INCLUDES)),)
-USER_UNITS += CellularAddress.o
+USER_UNITS += CellularAddress.o CellularClient.o
+$(OUT)/%/CellularClient.o: CellularClient.c CellularTelephony.h
+	mkdir -p "$(@D)"
+	$(DARWIN_CC) -target $*-apple-macos14.0 -O2 $(FLAGS) -D_DARWIN_C_SOURCE $(DARWIN_INCLUDES) -c $< -o "$@"
 $(OUT)/%/CellularAddress.o: CellularAddress.c CellularAddress.h $(HEADERS)
 	mkdir -p "$(@D)"
 	$(DARWIN_CC) -target $*-apple-macos14.0 -O2 $(FLAGS) -D_DARWIN_C_SOURCE $(DARWIN_INCLUDES) -c $< -o "$@"

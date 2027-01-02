@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "CellularController.h"
+#include "CellularTelephony.h"
 #include <sys/errno.h>
 #include <sys/kpi_mbuf.h>
 #include <net/kpi_interface.h>
@@ -221,8 +222,13 @@ enum cell_mpss_state cell_controller_poll(struct cell_controller *c, uint64_t ge
 	retire(c);
 	if (!c->runtime.platform.owner || c->closing)
 		return CELL_MPSS_DOWN;
+	cell_telephony_check(c, now);
 	enum cell_mpss_state state = cell_runtime_poll(&c->runtime, generation, now);
-	if (state == CELL_MPSS_ERROR || c->runtime.paused)
+	if (state == CELL_MPSS_ERROR) {
+		cell_telephony_offline(c);
+		return state;
+	}
+	if (c->runtime.paused)
 		return state;
 	cell_host_run();
 	struct cell_uplink *u = &c->runtime.data;
@@ -250,6 +256,7 @@ enum cell_mpss_state cell_controller_poll(struct cell_controller *c, uint64_t ge
 	 * after the last MPSS pump. Do not leave a dead interface published. */
 	if ((u->phase == CELL_LINK_CONFIGURED || u->phase == CELL_LINK_CONFIGURING) && !u->link->map.exclusive)
 		(void)cell_uplink_step(u, now);
+	cell_telephony_poll(c, now);
 	return state;
 }
 
@@ -266,10 +273,32 @@ enum cell_ipa_result cell_controller_event(struct cell_controller *c, uint64_t g
 	return rc;
 }
 
+void cell_controller_sleep(struct cell_controller *c, uint64_t generation)
+{
+	if (!c || !c->lock || c->runtime.edge.generation != generation || !c->runtime.platform.owner)
+		return;
+	cell_telephony_sleep(c, 1);
+	cell_runtime_sleep(&c->runtime, generation);
+}
+
+errno_t cell_controller_wake(struct cell_controller *c, uint64_t generation, uint64_t now)
+{
+	if (!c || !c->lock || !c->runtime.paused || c->runtime.edge.generation != generation ||
+	    now < c->runtime.now)
+		return EINVAL;
+	cell_telephony_check(c, now);
+	if (cell_runtime_wake(&c->runtime, generation, now))
+		return ENETDOWN;
+	cell_telephony_sleep(c, 0);
+	c->ops.schedule(c->ops.owner);
+	return 0;
+}
+
 void cell_controller_close(struct cell_controller *c, uint64_t generation)
 {
 	if (!c || !c->lock || generation != c->runtime.edge.generation)
 		return;
+	cell_telephony_offline(c);
 	cell_runtime_close(&c->runtime, generation);
 	retire(c);
 }
@@ -284,7 +313,10 @@ errno_t cell_controller_stop(struct cell_controller *c)
 	retire(c);
 	if (c->leased)
 		return EBUSY;
-	errno_t rc = cell_host_unregister();
+	errno_t rc = cell_telephony_unregister(c);
+	if (rc && rc != ENOENT)
+		return rc;
+	rc = cell_host_unregister();
 	if (!rc)
 		dispose(c);
 	return rc;

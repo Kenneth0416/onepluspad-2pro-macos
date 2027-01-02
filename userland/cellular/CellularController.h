@@ -60,6 +60,10 @@ errno_t cell_controller_open(struct cell_controller *c, const struct cell_runtim
 enum cell_mpss_state cell_controller_poll(struct cell_controller *c, uint64_t generation, uint64_t now);
 enum cell_ipa_result cell_controller_event(struct cell_controller *c, uint64_t generation,
 					    const uint8_t event[CELL_GSI_ELEMENT]);
+/* Use these PM entry points with a telephony client. They reject queued
+ * work on sleep and revalidate the owner before resuming MPSS traffic. */
+void cell_controller_sleep(struct cell_controller *c, uint64_t generation);
+errno_t cell_controller_wake(struct cell_controller *c, uint64_t generation, uint64_t now);
 /* For graceful shutdown complete cell_uplink_disconnect before closing.
  * On transport loss close locally and never address an unknown handle. */
 void cell_controller_close(struct cell_controller *c, uint64_t generation);

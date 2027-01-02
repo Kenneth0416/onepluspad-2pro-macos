@@ -11,6 +11,7 @@ static void wipe(void *buffer, size_t bytes)
 static int ready(const struct cell_service *s)
 {
 	return s && !s->suspended && s->link && s->link->control == &s->control &&
+	       (!s->consumer.active || s->consumer.active(s->consumer.owner) == 1) &&
 	       s->link->status.source[CELL_UIM] == CELL_VALID && s->link->status.sim == SIM_READY;
 }
 

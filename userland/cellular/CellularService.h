@@ -30,6 +30,7 @@ struct cell_consumer {
 	void (*changed)(void *owner, const struct cell_completion *result);
 	int (*incoming)(void *owner, const struct cell_wms_event *event);
 	int (*delivery)(void *owner, const struct cell_delivery_result *result);
+	int (*active)(void *owner); /* optional revocation check, including delayed GLINK TX */
 };
 enum { CELL_STORED_SLOTS = 16 };
 struct cell_stored_state {
