@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+CORE ?= ../..
+OUT ?= build
+QRTR := $(CORE)/drivers/soc/power/Sm8750Power
+SOURCES := Cellular.c CellularGlink.c CellularMap.c $(QRTR)/QcomQrtr.c $(QRTR)/QcomGlink.c
+UNITS := Cellular.o CellularGlink.o CellularMap.o QcomQrtr.o QcomGlink.o
+HEADERS := Cellular.h CellularGlink.h CellularMap.h $(QRTR)/QcomQrtr.h $(QRTR)/QcomGlink.h
+FLAGS := -std=c11 -Wall -Wextra -Werror -I$(QRTR) -I.
+DARWIN_CC ?= clang
+DARWIN_CXX ?= clang++
+DARWIN_LD ?= ld64.lld
+DARWIN_AR ?= llvm-ar
+ARCH ?= arm64
+SDKROOT ?= $(shell xcrun --sdk macosx --show-sdk-path)
+NAME := libSm8750Cellular.dylib
+HOST_FLAGS := $(FLAGS) -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all
+
+.PHONY: macos cross kernel iokit test
+
+# Production build includes the native SystemConfiguration adapter.
+macos:
+	mkdir -p "$(OUT)/macos-$(ARCH)"
+	$(DARWIN_CC) -arch $(ARCH) -mmacosx-version-min=14.0 -isysroot "$(SDKROOT)" \
+		$(FLAGS) -O2 -dynamiclib $(SOURCES) CellularNetwork.c \
+		-framework CoreFoundation -framework SystemConfiguration \
+		-Wl,-dead_strip,-install_name,@rpath/$(NAME) -Wl,-exported_symbol,'_cell_*' \
+		-o "$(OUT)/macos-$(ARCH)/$(NAME)"
+
+# LLVM cross-link against an external Darwin libSystem.tbd. No SDK frameworks.
+cross: $(OUT)/arm64e/libSm8750Cellular.a $(OUT)/arm64/$(NAME)
+
+# Compile the portable client and its existing transports once per architecture.
+define compile_unit
+$(OUT)/%/$(notdir $(1:.c=.o)): $(1) $(HEADERS)
+	mkdir -p "$$(@D)"
+	$$(DARWIN_CC) -target $$*-apple-macos14.0 -ffreestanding -O2 $$(FLAGS) -c $$< -o "$$@"
+endef
+$(foreach src,$(SOURCES),$(eval $(call compile_unit,$(src))))
+
+# KERNEL selects the existing GLINK memory barriers on the edge owner's side.
+kernel: $(OUT)/kernel/arm64e/libSm8750CellularMPSS.a $(OUT)/kernel/arm64/libSm8750CellularMPSS.a
+
+$(OUT)/kernel/%/libSm8750CellularMPSS.a: $(SOURCES) $(HEADERS)
+	mkdir -p "$(@D)"
+	set -e; for source in $(SOURCES); do \
+		name=$$(basename "$$source" .c); \
+		$(DARWIN_CC) -target $*-apple-macos26.0 -ffreestanding -DKERNEL -O2 $(FLAGS) \
+			-Wframe-larger-than=2048 -c "$$source" -o "$(@D)/$$name.o"; \
+	done
+	$(DARWIN_AR) --format=darwin rcsD "$@" $(addprefix $(@D)/,$(UNITS))
+
+# Use the provider's public kernel headers and generated IIG includes.
+iokit: $(OUT)/kernel/$(ARCH)/libSm8750CellularIOKit.a
+
+$(OUT)/kernel/%/libSm8750CellularIOKit.a: $(OUT)/kernel/%/libSm8750CellularMPSS.a CellularMapIOKit.cpp CellularMapIOKit.h
+	$(DARWIN_CXX) -target $*-apple-macos26.0 -std=gnu++20 -DKERNEL -ffreestanding \
+		-fapple-kext -fblocks -fno-rtti -fno-exceptions -O2 -Wall -Wextra -Werror \
+		-Wframe-larger-than=2048 $(KERNEL_CPPFLAGS) -c CellularMapIOKit.cpp -o "$(@D)/CellularMapIOKit.o"
+	$(DARWIN_AR) --format=darwin rcsD "$@" $(addprefix $(@D)/,$(UNITS)) "$(@D)/CellularMapIOKit.o"
+
+$(OUT)/arm64e/libSm8750Cellular.a: $(addprefix $(OUT)/arm64e/,$(UNITS))
+	$(DARWIN_AR) --format=darwin rcsD "$@" $^
+
+$(OUT)/arm64/$(NAME): $(addprefix $(OUT)/arm64/,$(UNITS)) $(SYSTEM_TBD)
+	test -f "$(SYSTEM_TBD)"
+	$(DARWIN_LD) -arch arm64 -platform_version macos 14.0 14.0 -dylib \
+		-dead_strip -install_name @rpath/$(NAME) -exported_symbol '_cell_*' \
+		-o "$@" $^
+
+test:
+	mkdir -p "$(OUT)/tests"
+	$(CC) $(HOST_FLAGS) $(SOURCES) tests/status.c -o "$(OUT)/tests/status"
+	"$(OUT)/tests/status"
+	$(CC) $(HOST_FLAGS) $(SOURCES) tests/glink.c -o "$(OUT)/tests/glink"
+	"$(OUT)/tests/glink"
+	$(CC) $(HOST_FLAGS) -Itests $(SOURCES) CellularNetwork.c tests/network.c -o "$(OUT)/tests/network"
+	"$(OUT)/tests/network"

@@ -1,0 +1,184 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+#include "CellularGlink.h"
+
+/* Public QRTR v1 header words, as written by QcomQrtr.c emit(). */
+enum { VERSION, TYPE, FROM_NODE, FROM_PORT, CONFIRM, PAYLOAD, TO_NODE, TO_PORT };
+
+static uint32_t word(const uint8_t *frame, unsigned index)
+{
+	const uint8_t *p = frame + index * sizeof(uint32_t);
+
+	return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static uint16_t transaction(const uint8_t *frame)
+{
+	const uint8_t *qmi = frame + QCOM_QRTR_HEADER;
+
+	return qmi[1] | qmi[2] << 8;
+}
+
+/* The GLINK callback must finish and return the receive intent before
+ * attempting transmission. Preserve one query per outstanding transaction
+ * and one acknowledgement per flow (Linux qrtr_tx_resume resets the count). */
+static int enqueue(void *context, const uint8_t *frame, uint32_t n)
+{
+	struct cell_mpss *m = context;
+	struct cell_mpss_frame *slot;
+
+	if (n < QCOM_QRTR_HEADER || n > sizeof m->hello.bytes)
+		return -1;
+	uint32_t type = word(frame, TYPE);
+	if (type == QCOM_QRTR_HELLO) {
+		slot = &m->hello;
+	} else {
+		uint32_t i = word(frame, FROM_PORT) - m->route.first_port;
+
+		if (i >= CELL_SOURCES)
+			return -1;
+		if (type == QCOM_QRTR_RESUME_TX)
+			slot = &m->resume[i];
+		else if (type == QCOM_QRTR_DATA && n >= QCOM_QRTR_HEADER + QCOM_QMI_HEADER &&
+			 word(frame, PAYLOAD) == QCOM_QMI_HEADER && frame[QCOM_QRTR_HEADER] == QCOM_QMI_REQUEST &&
+			 m->link.waiting[i] && m->link.waiting[i] == transaction(frame))
+			slot = &m->query[i];
+		else
+			return -1;
+	}
+	__builtin_memcpy(slot->bytes, frame, n);
+	slot->length = (uint8_t)n;
+	return 0;
+}
+
+static void offline(struct cell_mpss *m)
+{
+	if (m->link.router.send) {
+		m->serial = m->link.serial;
+		m->map_generation = m->link.map.generation;
+	}
+	cell_stop(&m->link);
+	m->hello.length = 0;
+	for (unsigned i = 0; i < CELL_SOURCES; i++)
+		m->resume[i].length = m->query[i].length = 0;
+}
+
+static void state(void *context, QcomGlinkChannel *channel, int up)
+{
+	struct cell_mpss *m = context;
+
+	if (channel != m->channel)
+		return;
+	offline(m);
+	if (up && !cell_start(&m->link, enqueue, m, m->route.node, m->route.first_port, m->route.instances)) {
+		m->link.serial = m->serial;
+		m->link.map.generation = m->map_generation;
+	}
+}
+
+/* QcomGlink.c handle_data() assembles TX_DATA and TX_DATA_CONT per receive
+ * intent. Its storage expires on return. Never retain a pointer to it. */
+static void receive(void *context, QcomGlinkChannel *channel, const uint8_t *frame, uint32_t n)
+{
+	struct cell_mpss *m = context;
+	struct cell_link *link = &m->link;
+
+	if (channel != m->channel || !link->router.send || n < QCOM_QRTR_HEADER || word(frame, VERSION) != 1)
+		return;
+	if (word(frame, TYPE) == QCOM_QRTR_DATA) {
+		uint32_t i = word(frame, TO_PORT) - link->first_port;
+
+		if (i >= CELL_SOURCES || !link->remote[i] || word(frame, TO_NODE) != m->route.node ||
+		    word(frame, FROM_NODE) != link->router.remote_node || word(frame, FROM_PORT) != link->remote[i])
+			return;
+	}
+	if (cell_receive(link, frame, n) < 0)
+		return;
+	/* A server can disappear and return at the same address in one poll. */
+	for (unsigned i = 0; i < CELL_SOURCES; i++)
+		if (!link->remote[i])
+			m->resume[i].length = m->query[i].length = 0;
+}
+
+int cell_mpss_bind(struct cell_mpss *m, QcomGlink *edge, const struct cell_mpss_route *r,
+		   uint8_t *storage, size_t bytes, uint32_t count)
+{
+	static const QcomGlinkClient callbacks = { state, receive };
+	static const char name[] = "IPCRTR"; /* Linux net/qrtr/smd.c */
+
+	if (!m || m->channel || !edge || edge->broken || !r || r->node == QCOM_QRTR_NODE_BROADCAST ||
+	    !r->first_port || r->first_port > QCOM_QRTR_PORT_CTRL - CELL_SOURCES ||
+	    !storage || !count || count > QCOM_GLINK_MAX_LOCAL_INTENTS || bytes % count ||
+	    bytes / count < sizeof m->hello.bytes || bytes / count > UINT32_MAX)
+		return -1;
+	for (unsigned i = 0; i < QCOM_GLINK_MAX_CHANNELS; i++)
+		if (edge->channel[i].used && !__builtin_memcmp(edge->channel[i].name, name, sizeof name))
+			return -1;
+	QcomGlinkChannel *channel = qcom_glink_channel(edge, name, (uint32_t)(bytes / count), count,
+						      storage, &callbacks, m, 0);
+	if (!channel)
+		return -1;
+	m->route = *r;
+	m->edge = edge;
+	m->channel = channel;
+	return 0;
+}
+
+static enum cell_mpss_state transmit(struct cell_mpss *m, struct cell_mpss_frame *slot)
+{
+	if (!slot->length)
+		return CELL_MPSS_READY;
+	int rc = qcom_glink_send(m->edge, m->channel, slot->bytes, slot->length);
+
+	if (rc == QcomGlinkAgain)
+		return CELL_MPSS_BLOCKED;
+	if (rc != QcomGlinkOk) {
+		offline(m);
+		return CELL_MPSS_ERROR;
+	}
+	slot->length = 0;
+	return CELL_MPSS_READY;
+}
+
+enum cell_mpss_state cell_mpss_drain(struct cell_mpss *m)
+{
+	if (!m || !m->channel)
+		return CELL_MPSS_ERROR;
+	if (m->edge->broken) {
+		offline(m);
+		return CELL_MPSS_ERROR;
+	}
+	if (!m->channel->up)
+		return CELL_MPSS_DOWN;
+	if (!m->link.router.send || cell_flush(&m->link))
+		return CELL_MPSS_ERROR;
+	enum cell_mpss_state rc = transmit(m, &m->hello);
+
+	/* A timeout, indication or service replacement can supersede a queued GET.
+	 * Send flow control before any new query on the same connection. */
+	for (unsigned pass = 0; pass < 2 && rc == CELL_MPSS_READY; pass++)
+		for (unsigned i = 0; i < CELL_SOURCES && rc == CELL_MPSS_READY; i++) {
+			struct cell_mpss_frame *slot = pass ? &m->query[i] : &m->resume[i];
+
+			if (!slot->length)
+				continue;
+			if (word(slot->bytes, TO_NODE) != m->link.router.remote_node ||
+			    word(slot->bytes, TO_PORT) != m->link.remote[i] ||
+			    (pass && transaction(slot->bytes) != m->link.waiting[i])) {
+				slot->length = 0;
+				continue;
+			}
+			rc = transmit(m, slot);
+		}
+	return rc;
+}
+
+void cell_mpss_end(struct cell_mpss *m)
+{
+	if (m && m->channel) {
+		offline(m);
+		m->channel->client = (QcomGlinkClient){ 0 };
+		m->channel->context = NULL;
+		m->channel = NULL;
+		m->edge = NULL;
+	}
+}
