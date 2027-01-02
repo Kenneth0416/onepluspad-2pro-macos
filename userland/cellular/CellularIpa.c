@@ -42,7 +42,7 @@ static int valid(const struct cell_gsi_queue *q, size_t minimum)
 
 int cell_ipa_separate(const struct cell_ipa_provider *p, const void *cpu, size_t bytes)
 {
-	if (!p || !range((uintptr_t)cpu, bytes))
+	if (!p || p->event_count > 2 || !range((uintptr_t)cpu, bytes))
 		return 0;
 	for (unsigned k = 0; k < 2; k++) {
 		const struct cell_gsi_queue *q = k ? &p->tx : &p->rx;
@@ -52,17 +52,37 @@ int cell_ipa_separate(const struct cell_ipa_provider *p, const void *cpu, size_t
 		    overlaps((uintptr_t)q->packets, q->pool_bytes, (uintptr_t)cpu, bytes))
 			return 0;
 	}
+	for (unsigned k = 0; k < p->event_count; k++) {
+		const struct cell_gsi_events *e = p->events + k;
+		if (!range((uintptr_t)e->records, e->bytes) ||
+		    overlaps((uintptr_t)e->records, e->bytes, (uintptr_t)cpu, bytes))
+			return 0;
+	}
 	return 1;
 }
 
 static int distinct(const struct cell_ipa_provider *p, const struct cell_ipa *ipa)
 {
 	const struct cell_gsi_queue *a = &p->tx, *b = &p->rx;
-	const uintptr_t cpu[] = { (uintptr_t)a->descriptors, (uintptr_t)a->packets,
-				  (uintptr_t)b->descriptors, (uintptr_t)b->packets };
-	const uint64_t device[] = { a->ring_iova, a->pool_iova, b->ring_iova, b->pool_iova };
-	const size_t size[] = { a->ring_bytes, a->pool_bytes, b->ring_bytes, b->pool_bytes };
-	for (unsigned i = 0; i < 4; i++) {
+	uintptr_t cpu[6] = { (uintptr_t)a->descriptors, (uintptr_t)a->packets,
+			     (uintptr_t)b->descriptors, (uintptr_t)b->packets };
+	uint64_t device[6] = { a->ring_iova, a->pool_iova, b->ring_iova, b->pool_iova };
+	size_t size[6] = { a->ring_bytes, a->pool_bytes, b->ring_bytes, b->pool_bytes };
+	if (p->event_count > 2 || (p->event_count && (!p->credit || !p->read_rp)))
+		return 0;
+	for (unsigned k = 0; k < p->event_count; k++) {
+		const struct cell_gsi_events *e = p->events + k;
+		size_t bytes = e->bytes;
+		if (bytes < 2 * CELL_GSI_ELEMENT || bytes > UINT16_MAX || (bytes & (bytes - 1)) ||
+		    (e->iova & (bytes - 1)) || (uintptr_t)e->records % CELL_GSI_ELEMENT ||
+		    !range((uintptr_t)e->records, bytes) || !range(e->iova, bytes) ||
+		    (k && e->id == p->events[0].id))
+			return 0;
+		cpu[4+k] = (uintptr_t)e->records;
+		device[4+k] = e->iova;
+		size[4+k] = bytes;
+	}
+	for (unsigned i = 0; i < 4u + p->event_count; i++) {
 		if (overlaps(cpu[i], size[i], (uintptr_t)ipa, sizeof *ipa))
 			return 0;
 		for (unsigned j = 0; j < i; j++)
@@ -124,6 +144,39 @@ static int publish(struct cell_ipa *i, const struct cell_gsi_queue *q, unsigned 
 	return -1;
 }
 
+/* OnePlusOSS d50b305f gsi.c:751-811 and 1994-2019. An initially
+ * empty event ring has RP at base and grants all but one slot. */
+static int grant_event(const struct cell_ipa_provider *p, unsigned k, size_t offset, int prime)
+{
+	const struct cell_gsi_events *e = p->events + k;
+#if defined(__aarch64__) && defined(KERNEL)
+	/* Finish reading the old event before the producer can overwrite it. */
+	__asm__ volatile("dmb osh" ::: "memory");
+#else
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+	return p->leased(p->owner, p->generation) != 1 ||
+	       p->credit(p->owner, p->generation, e->id, e->iova + offset, prime);
+}
+
+static int prime_events(const struct cell_ipa_provider *p)
+{
+	for (unsigned k = 0; k < p->event_count; k++) {
+		const struct cell_gsi_events *e = p->events + k;
+		uint64_t rp = 0;
+		if (p->leased(p->owner, p->generation) != 1 ||
+		    p->read_rp(p->owner, p->generation, e->id, &rp) || rp != e->iova)
+			return -1;
+	}
+	for (unsigned k = 0; k < p->event_count; k++) {
+		const struct cell_gsi_events *e = p->events + k;
+		__builtin_memset(e->records, 0, e->bytes);
+		if (grant_event(p, k, e->bytes - CELL_GSI_ELEMENT, 1))
+			return -1;
+	}
+	return 0;
+}
+
 int cell_ipa_bind(struct cell_ipa *i, struct cell_link *link, const struct cell_ipa_provider *p,
 		  void *consumer, cell_ipa_input_fn input)
 {
@@ -149,6 +202,10 @@ int cell_ipa_bind(struct cell_ipa *i, struct cell_link *link, const struct cell_
 	    !cell_ipa_separate(p, p, sizeof *p) || p->leased(p->owner, p->generation) != 1)
 		return -1;
 	*i = (struct cell_ipa){ .hw = *p, .link = link, .consumer = consumer, .input = input, .running = 1 };
+	if (prime_events(&i->hw)) {
+		cell_ipa_stop(i, p->generation);
+		return -1;
+	}
 	/* One unused slot distinguishes a full GPI queue from an empty one. */
 	while (advance(&i->hw.rx, i->rx.next) != i->rx.done)
 		post(&i->hw.rx, &i->rx, i->hw.rx.stride, 1);
@@ -210,7 +267,7 @@ static size_t strip(const struct cell_ipa *ipa, uint8_t *data, size_t n)
 	return used;
 }
 
-enum cell_ipa_result cell_ipa_complete(struct cell_ipa *i, uint64_t gen, const uint8_t event[CELL_GSI_ELEMENT])
+static enum cell_ipa_result complete(struct cell_ipa *i, uint64_t gen, const uint8_t event[CELL_GSI_ELEMENT])
 {
 	if (!i || !i->running || i->hw.generation != gen || !event)
 		return CELL_IPA_OBSOLETE;
@@ -249,4 +306,56 @@ enum cell_ipa_result cell_ipa_complete(struct cell_ipa *i, uint64_t gen, const u
 		return fault(i);
 	post(q, c, q->stride, 1);
 	return publish(i, q, c->next) ? CELL_IPA_ERROR : result;
+}
+
+enum cell_ipa_result cell_ipa_complete(struct cell_ipa *i, uint64_t gen, const uint8_t event[CELL_GSI_ELEMENT])
+{
+	if (!i || i->hw.event_count)
+		return CELL_IPA_OBSOLETE;
+	return complete(i, gen, event);
+}
+
+enum cell_ipa_result cell_ipa_poll(struct cell_ipa *i, uint64_t gen, unsigned budget, unsigned *consumed)
+{
+	if (!consumed)
+		return CELL_IPA_ERROR;
+	*consumed = 0;
+	if (!i || !i->running || i->hw.generation != gen || !i->hw.event_count)
+		return CELL_IPA_OBSOLETE;
+	const struct cell_ipa_provider *p = &i->hw;
+	unsigned empty = 0;
+	while (*consumed < budget && empty < p->event_count) {
+		unsigned k = i->next_ring;
+		i->next_ring = (k + 1) % p->event_count;
+		const struct cell_gsi_events *e = p->events + k;
+		uint64_t rp = 0;
+		if (p->leased(p->owner, gen) != 1 || p->read_rp(p->owner, gen, e->id, &rp) ||
+		    rp < e->iova || rp - e->iova >= e->bytes || rp % CELL_GSI_ELEMENT)
+			return fault(i);
+		size_t at = i->event_offset[k];
+		if (e->iova + at == rp) {
+			empty++;
+			continue;
+		}
+		empty = 0;
+#if defined(__aarch64__) && defined(KERNEL)
+		__asm__ volatile("dmb oshld" ::: "memory");
+#else
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+#endif
+		uint8_t event[CELL_GSI_ELEMENT];
+		__builtin_memcpy(event, e->records + at, sizeof event);
+		if (p->event_count == 2 && event[15] != (k ? p->rx.channel : p->tx.channel))
+			return fault(i);
+		/* The last reserved slot moves to the consumed entry. Return the
+		 * credit before complete() can post another RX channel descriptor. */
+		if (grant_event(p, k, at, 0))
+			return fault(i);
+		i->event_offset[k] = (at + CELL_GSI_ELEMENT) % e->bytes;
+		(*consumed)++;
+		enum cell_ipa_result rc = complete(i, gen, event);
+		if (rc == CELL_IPA_ERROR || rc == CELL_IPA_OBSOLETE)
+			return rc;
+	}
+	return CELL_IPA_OK;
 }

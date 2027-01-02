@@ -43,6 +43,31 @@ static int consume(void *owner, uint64_t generation, const uint8_t *data, size_t
 	return 0;
 }
 
+_Alignas(64) static uint8_t events[64];
+static uint64_t rp, credit_wp;
+static unsigned primes, credits;
+
+static int read_rp(void *owner, uint64_t gen, uint8_t id, uint64_t *value)
+{
+	assert(owner == client && gen == epoch && id == 7);
+	*value = rp;
+	return 0;
+}
+
+static int credit(void *owner, uint64_t gen, uint8_t id, uint64_t wp, int prime)
+{
+	assert(owner == client && gen == epoch && id == 7);
+	if (prime) {
+		assert(wp == 0x3030);
+		primes++;
+	} else {
+		assert(wp == 0x3000 + 16 * (credits % 4));
+		credits++;
+	}
+	credit_wp = wp;
+	return 0;
+}
+
 void exercise_ipa(struct cell_link *link, uint64_t generation)
 {
 	struct cell_ipa_provider hw = {
@@ -99,4 +124,29 @@ void exercise_ipa(struct cell_link *link, uint64_t generation)
 	assert(cell_ipa_complete(&ipa, epoch, evt) == CELL_IPA_DROPPED && rx_wp == 0x2020);
 	assert(cell_ipa_complete(&ipa, epoch, evt) == CELL_IPA_ERROR);
 	assert(stopped == 1 && !ipa.running && cell_ipa_bind(&ipa, link, &hw, link, consume) < 0);
+	/* A second provider owns coherent event credits. Check wrap, fairness
+	 * budgets, stale IRQs, overlapping mappings and invalid producer RP. */
+	struct cell_ipa polled = { 0 };
+	hw.event_count = 1;
+	hw.read_rp = read_rp;
+	hw.credit = credit;
+	hw.events[0] = (struct cell_gsi_events){ events, 0x1000, sizeof events, 7 };
+	assert(cell_ipa_bind(&polled, link, &hw, link, consume) < 0 && !primes);
+	hw.events[0].iova = rp = 0x3000;
+	assert(!cell_ipa_bind(&polled, link, &hw, link, consume) && primes == 1);
+	unsigned done = 1;
+	assert(cell_ipa_poll(&polled, epoch + 1, 1, &done) == CELL_IPA_OBSOLETE && !done);
+	assert(cell_ipa_poll(&polled, epoch, 2, &done) == CELL_IPA_OK && !done);
+	assert(cell_ipa_complete(&polled, epoch, evt) == CELL_IPA_OBSOLETE);
+	for (unsigned n = 0; n < 5; n++) {
+		unsigned offset = n % 4 * CELL_GSI_ELEMENT;
+		evt[0] = (uint8_t)offset;
+		memcpy(events + offset, evt, sizeof evt);
+		rp = 0x3000 + (n + 1) % 4 * CELL_GSI_ELEMENT;
+		assert(cell_ipa_poll(&polled, epoch, 1, &done) == CELL_IPA_OK && done == 1);
+		assert(credits == n + 1 && credit_wp == 0x3000 + offset);
+	}
+	rp++;
+	assert(cell_ipa_poll(&polled, epoch, 2, &done) == CELL_IPA_ERROR && !done);
+	assert(stopped == 2 && !polled.running && credits == 5);
 }

@@ -233,11 +233,22 @@ enum cell_mpss_state cell_controller_poll(struct cell_controller *c, uint64_t ge
 		if (c->error)
 			(void)cell_uplink_configured(u, gen, 0);
 	}
-	if (c->leased && !c->retiring)
+	if (c->leased && !c->retiring) {
+		if (c->nic.ipa.running && c->nic.ipa.hw.event_count) {
+			enum { EVENT_BUDGET = 64 };
+			unsigned consumed;
+			if (cell_ipa_poll(&c->nic.ipa, c->leased, EVENT_BUDGET, &consumed) == CELL_IPA_ERROR) {
+				c->error = EIO;
+				cell_bsd_cancel(&c->nic.port, c->leased);
+			} else if (consumed == EVENT_BUDGET) {
+				c->ops.schedule(c->ops.owner);
+			}
+		}
 		drain(c);
+	}
 	/* A socket disconnect, DMA error or address loss can unbind MAP
 	 * after the last MPSS pump. Do not leave a dead interface published. */
-	if (u->phase == CELL_LINK_CONFIGURED && !u->link->map.exclusive)
+	if ((u->phase == CELL_LINK_CONFIGURED || u->phase == CELL_LINK_CONFIGURING) && !u->link->map.exclusive)
 		(void)cell_uplink_step(u, now);
 	return state;
 }
