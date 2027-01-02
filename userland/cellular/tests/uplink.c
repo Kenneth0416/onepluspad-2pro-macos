@@ -143,6 +143,12 @@ int main(void)
 	assert(!link.mux.transaction && !cell_uplink_wake(&u, 100));
 	assert(cell_uplink_step(&u, 101) == CELL_LINK_DISCOVERY && link.waiting[CELL_UIM]);
 	assert(cell_uplink_step(&u, 121) == CELL_LINK_FAILED && approvals == 8);
+	cell_expire(&link, CELL_UIM, link.waiting[CELL_UIM]);
+	assert(link.status.source[CELL_UIM] == CELL_EXPIRED);
+	assert(!cell_uplink_connect(&u, 122));
+	assert(cell_uplink_step(&u, 122) == CELL_LINK_DISCOVERY && link.waiting[CELL_UIM]);
+	cell_expire(&link, CELL_UIM, link.waiting[CELL_UIM]);
+	assert(cell_uplink_step(&u, 123) == CELL_LINK_FAILED && approvals == 8);
 	cell_uplink_close(&u);
 	cell_stop(&link);
 	puts("QRTR: MUX, family, owned data, WDA, IP change, reconnect, stop and wake passed");

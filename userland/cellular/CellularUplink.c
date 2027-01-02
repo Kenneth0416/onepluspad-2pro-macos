@@ -72,6 +72,15 @@ int cell_uplink_connect(struct cell_uplink *u, uint64_t now)
 	u->clock = now;
 	u->wanted = 1;
 	u->was_up = 0;
+	/* An explicit connection request may refresh a previous failed
+	 * read once. Never retry the same denial inside the discovery loop,
+	 * or reissue a transmitted Start with an uncertain result. */
+	for (unsigned i = CELL_UIM; i <= CELL_WDS; i++) {
+		enum cell_result state = u->link->status.source[i];
+		if (!u->link->waiting[i] && (state == CELL_EXPIRED || state == CELL_QUEUE_FULL ||
+					      state == CELL_REFUSED))
+			u->link->status.source[i] = CELL_STALE;
+	}
 	enter(u, CELL_LINK_DISCOVERY);
 	return 0;
 }
