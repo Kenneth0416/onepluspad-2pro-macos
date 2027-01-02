@@ -24,12 +24,18 @@ static void receive_sms(struct cell_service *s, const QcomQmiMessage *m)
 {
 	struct cell_wms_event e;
 
-	if (!ready(s) || !s->listening || !s->consumer.incoming || m->message != CELL_WMS_REPORT)
+	if (!ready(s) || !s->listening || m->message != CELL_WMS_REPORT)
 		return;
 	if (cell_wms_receive(&s->sms, m->message, m->tlvs, m->length, &e) != CELL_WMS_NONE) {
 		int room = s->count < s->consumer.capacity;
-		if ((!e.ack_required || room) && s->consumer.incoming(s->consumer.owner, &e) == 1 &&
-		    e.ack_required) {
+		int accepted = 0;
+		if (!e.ack_required || room) {
+			if (s->inbox.config.session && e.kind == CELL_WMS_DELIVER)
+				accepted = cell_inbox_incoming(&s->inbox, &e);
+			else if (s->consumer.incoming)
+				accepted = s->consumer.incoming(s->consumer.owner, &e);
+		}
+		if (accepted == 1 && e.ack_required) {
 			size_t slot = (s->head + s->count) % s->consumer.capacity;
 			if (wms_take(&s->sms, &e, s->consumer.receipts + slot))
 				s->count++;
@@ -49,6 +55,7 @@ static void changed(void *context, enum cell_source source, enum cell_control_ev
 
 	if (source == CELL_WMS) {
 		if (event == CELL_LOST) {
+			cell_inbox_reset(&s->inbox);
 			cell_wms_reset(&s->sms);
 			clear_receipts(s);
 			s->listening = 0;
@@ -98,6 +105,16 @@ int cell_service_open(struct cell_service *s, struct cell_link *link, struct cel
 	return 0;
 }
 
+int cell_service_inbox(struct cell_service *s, const struct cell_inbox_config *config)
+{
+	if (!ready(s) || !config || s->sms.waiting || s->listening ||
+	    (config->session && config->session != &s->sms))
+		return -1;
+	struct cell_inbox_config c = *config;
+	c.session = &s->sms;
+	return cell_inbox_init(&s->inbox, &c) ? 0 : -1;
+}
+
 void cell_service_pause(struct cell_service *s)
 {
 	if (!s || !s->link || s->suspended)
@@ -125,6 +142,7 @@ void cell_service_close(struct cell_service *s)
 		s->mpss->control = NULL;
 	if (s->link->control == &s->control)
 		s->link->control = NULL;
+	cell_inbox_reset(&s->inbox);
 	cell_wms_reset(&s->sms);
 	clear_receipts(s);
 	wipe(s, sizeof *s);
@@ -169,6 +187,8 @@ int cell_service_pump(struct cell_service *s)
 {
 	if (!s || !s->link)
 		return -1;
+	if (s->inbox.config.session)
+		(void)cell_inbox_expire(&s->inbox);
 	if (!ready(s) || s->sms.waiting)
 		return 0;
 	if (s->count) {
@@ -196,13 +216,15 @@ uint16_t cell_service_watch(struct cell_service *s, enum cell_source source, uin
 		return submit_voice(s, &r);
 	}
 	struct cell_wms_request r;
-	if (source != CELL_WMS || (message == CELL_WMS_REPORT && enable && !s->consumer.incoming) ||
+	if (source != CELL_WMS || (message == CELL_WMS_REPORT && enable &&
+			   !s->consumer.incoming && !s->inbox.config.session) ||
 	    !cell_wms_watch(&s->sms, cell_control_next(s->link, source), message, enable, &r))
 		return 0;
 	if (message == CELL_WMS_REPORT) {
 		s->enable_pending = (uint8_t)enable;
 		if (!enable) {
 			s->listening = 0;
+			cell_inbox_reset(&s->inbox);
 			clear_receipts(s);
 		}
 	}

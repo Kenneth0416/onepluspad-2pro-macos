@@ -43,6 +43,18 @@ static int accept(void *owner, const struct cell_wms_event *event)
 	return event->transaction_id != 3;
 }
 
+static uint64_t now(void *owner)
+{
+	(void)owner;
+	return 5;
+}
+
+static int message(void *owner, const struct cell_wms_event *e, const uint16_t *text, size_t units)
+{
+	assert(units == 1 && text[0] == 0x6c34);
+	return accept(owner, e);
+}
+
 static void answer(unsigned source, unsigned id, uint16_t tid)
 {
 	uint8_t message[] = { 2, tid, tid >> 8, id, 0, 7, 0, 2, 4, 0, 0, 0, 0, 0 };
@@ -113,9 +125,19 @@ int main(void)
 	assert(!service.voice.valid && !service.sms.parts && !memcmp(segments, empty, sizeof empty));
 	assert(!cell_service_calls(&service));
 	cell_service_resume(&service);
+	struct cell_inbox_group group[2];
+	uint16_t decoded[80];
+	struct cell_inbox_config config = {
+		.groups = group, .capacity = 2, .parts = segments, .slots = 2,
+		.text = decoded, .units = 80, .lifetime = 60, .now = now, .accept = message, .context = &service
+	};
+	assert(!cell_service_inbox(&service, &config));
+	answer(CELL_WMS, 1, cell_service_watch(&service, CELL_WMS, 1, 1));
+	assert(!qcom_qrtr_send_data(&peer, SMS, LOCAL, FIRST + CELL_WMS, mt, sizeof mt));
+	assert(received == 4 && service.count == 1);
 	assert(cell_service_calls(&service));
 	cell_service_close(&service);
-	assert(!link.control && !service.link);
+	assert(!link.control && !service.link && !memcmp(segments, empty, sizeof empty));
 	cell_stop(&link);
 	puts("QRTR service: outbound segments, inbound receipts, call revision and suspension passed");
 	return 0;

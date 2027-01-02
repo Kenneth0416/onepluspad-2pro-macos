@@ -3,6 +3,7 @@
 #define SM8750_CELLULAR_SERVICE_H
 #include "CellularControl.h"
 #include "CellularGlink.h"
+#include "CellularInbox.h"
 #include "CellularVoice.h"
 #include "CellularWmsInternal.h"
 
@@ -36,6 +37,7 @@ struct cell_service {
 	struct cell_control control;
 	struct cell_voice voice;
 	struct cell_wms sms;
+	struct cell_inbox inbox;
 	struct cell_wms_receipt single;
 	size_t head, count;
 	uint8_t listening, enable_pending, suspended;
@@ -46,6 +48,9 @@ struct cell_service {
  * separately. Stop before destroying the link or changing the grant. */
 int cell_service_open(struct cell_service *s, struct cell_link *link, struct cell_mpss *mpss,
 		      const struct cell_consumer *consumer);
+/* Optional before enabling REPORT. The service supplies the session. A
+ * service reset erases all pooled segments and requires a fresh binding. */
+int cell_service_inbox(struct cell_service *s, const struct cell_inbox_config *config);
 void cell_service_close(struct cell_service *s);
 void cell_service_pause(struct cell_service *s);
 void cell_service_resume(struct cell_service *s);
