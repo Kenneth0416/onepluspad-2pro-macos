@@ -4,7 +4,12 @@ OUT ?= build
 QRTR := $(CORE)/drivers/soc/power/Sm8750Power
 SOURCES := Cellular.c CellularControl.c CellularWda.c CellularMux.c CellularUplink.c CellularWDS.c CellularGlink.c CellularMpssEdge.c CellularMap.c $(QRTR)/QcomSmem.c $(QRTR)/QcomQrtr.c $(QRTR)/QcomGlink.c
 UNITS := $(notdir $(SOURCES:.c=.o))
-USER_SOURCES := $(SOURCES) CellularSms.c CellularWms.c CellularVoice.c CellularInbox.c CellularService.c CellularRuntime.c
+SERVICE_SOURCES := CellularSms.c CellularWms.c CellularVoice.c CellularInbox.c CellularService.c CellularRuntime.c
+USER_SOURCES := $(SOURCES) $(SERVICE_SOURCES)
+BSD_SOURCES := CellularBSD.c CellularInterface.c CellularHost.c CellularController.c
+BSD_HEADERS := $(BSD_SOURCES:.c=.h) CellularIpa.h
+PROVIDER_SOURCES := $(USER_SOURCES) CellularIpa.c $(BSD_SOURCES)
+PROVIDER_UNITS := $(notdir $(PROVIDER_SOURCES:.c=.o))
 USER_UNITS := $(notdir $(USER_SOURCES:.c=.o))
 USER_HEADERS := CellularSms.h CellularWms.h CellularWmsInternal.h CellularVoice.h CellularInbox.h CellularService.h CellularRuntime.h
 HEADERS := Cellular.h CellularControl.h CellularWda.h CellularMux.h CellularUplink.h CellularWDS.h CellularWDSInternal.h CellularGlink.h CellularMpssEdge.h CellularMap.h $(QRTR)/QcomSmem.h $(QRTR)/QcomQrtr.h $(QRTR)/QcomGlink.h
@@ -13,12 +18,13 @@ DARWIN_CC ?= clang
 DARWIN_CXX ?= clang++
 DARWIN_LD ?= ld64.lld
 DARWIN_AR ?= llvm-ar
+LLVM_LINK ?= llvm-link
 ARCH ?= arm64
 SDKROOT ?= $(shell xcrun --sdk macosx --show-sdk-path)
 NAME := libSm8750Cellular.dylib
 HOST_FLAGS := $(FLAGS) -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all
 
-.PHONY: macos cross kernel iokit bsd test
+.PHONY: macos cross kernel iokit bsd provider test
 
 # Production build includes the native SystemConfiguration adapter.
 macos:
@@ -57,32 +63,37 @@ $(foreach src,$(USER_SOURCES),$(eval $(call compile_unit,$(src))))
 # KERNEL selects the existing GLINK memory barriers on the edge owner's side.
 kernel: $(OUT)/kernel/arm64e/libSm8750CellularMPSS.a $(OUT)/kernel/arm64/libSm8750CellularMPSS.a
 
-$(OUT)/kernel/%/libSm8750CellularMPSS.a: $(SOURCES) $(HEADERS)
-	mkdir -p "$(@D)"
-	set -e; for source in $(SOURCES); do \
-		name=$$(basename "$$source" .c); \
-		$(DARWIN_CC) -target $*-apple-macos26.0 -ffreestanding -DKERNEL -O2 $(FLAGS) \
-			-Wframe-larger-than=2048 -c "$$source" -o "$(@D)/$$name.o"; \
-	done
-	$(DARWIN_AR) --format=darwin rcsD "$@" $(addprefix $(@D)/,$(UNITS))
+KERNEL_FLAGS := -ffreestanding -DKERNEL -O2 $(FLAGS) -Wframe-larger-than=2048 -fno-unwind-tables -mno-red-zone
 
-# Optional raw-IP provider. XNU marks the network extension KPIs deprecated.
+# Keep protocol sources freestanding. Only the DLIL and kernel control
+# adapters depend on XNU headers. The optional provider target links LLVM
+# bitcode to a single relocatable object, never a signed kernel collection.
+define kernel_unit
+$(OUT)/kernel/%/$(notdir $(1:.c=.o)): $(1) $(HEADERS) $(USER_HEADERS) $(BSD_HEADERS) Makefile
+	mkdir -p "$$(@D)"
+	$$(DARWIN_CC) -target $$*-apple-macos26.0 $$(KERNEL_FLAGS) $(if $(filter $(1),$(BSD_SOURCES)),-fblocks -Wno-deprecated-declarations $$(KERNEL_CPPFLAGS)) -c $$< -o "$$@"
+$(OUT)/kernel/%/$(notdir $(1:.c=.bc)): $(1) $(HEADERS) $(USER_HEADERS) $(BSD_HEADERS) Makefile
+	mkdir -p "$$(@D)"
+	$$(DARWIN_CC) -target $$*-apple-macos26.0 $$(KERNEL_FLAGS) $(if $(filter $(1),$(BSD_SOURCES)),-fblocks -Wno-deprecated-declarations $$(KERNEL_CPPFLAGS)) -emit-llvm -c $$< -o "$$@"
+endef
+$(foreach src,$(PROVIDER_SOURCES),$(eval $(call kernel_unit,$(src))))
+
+$(OUT)/kernel/%/libSm8750CellularMPSS.a: $(addprefix $(OUT)/kernel/%/,$(UNITS))
+	$(DARWIN_AR) --format=darwin rcsD "$@" $^
+
 bsd: $(OUT)/kernel/$(ARCH)/libSm8750CellularBSD.a
 
-$(OUT)/kernel/%/libSm8750CellularBSD.a: $(OUT)/kernel/%/libSm8750CellularMPSS.a CellularBSD.c CellularBSD.h CellularInterface.c CellularInterface.h CellularIpa.c CellularIpa.h CellularHost.c CellularHost.h
-	$(DARWIN_CC) -target $*-apple-macos26.0 -ffreestanding -DKERNEL -O2 $(FLAGS) \
-		-fblocks -Wframe-larger-than=2048 -Wno-deprecated-declarations $(KERNEL_CPPFLAGS) \
-		-c CellularBSD.c -o "$(@D)/CellularBSD.o"
-	$(DARWIN_CC) -target $*-apple-macos26.0 -ffreestanding -DKERNEL -O2 $(FLAGS) \
-		-fblocks -Wframe-larger-than=2048 -Wno-deprecated-declarations $(KERNEL_CPPFLAGS) \
-		-c CellularHost.c -o "$(@D)/CellularHost.o"
-	$(DARWIN_CC) -target $*-apple-macos26.0 -ffreestanding -DKERNEL -O2 $(FLAGS) \
-		-fblocks -Wframe-larger-than=2048 -Wno-deprecated-declarations $(KERNEL_CPPFLAGS) \
-		-c CellularInterface.c -o "$(@D)/CellularInterface.o"
-	$(DARWIN_CC) -target $*-apple-macos26.0 -ffreestanding -DKERNEL -O2 $(FLAGS) \
-		-Wframe-larger-than=2048 -c CellularIpa.c -o "$(@D)/CellularIpa.o"
-	$(DARWIN_AR) --format=darwin rcsD "$@" $(addprefix $(@D)/,$(UNITS)) \
-		"$(@D)/CellularBSD.o" "$(@D)/CellularInterface.o" "$(@D)/CellularIpa.o" "$(@D)/CellularHost.o"
+$(OUT)/kernel/%/libSm8750CellularBSD.a: $(addprefix $(OUT)/kernel/%/,$(PROVIDER_UNITS))
+	$(DARWIN_AR) --format=darwin rcsD "$@" $^
+
+provider: $(OUT)/kernel/$(ARCH)/Sm8750Cellular.o
+
+$(OUT)/kernel/%/Sm8750Cellular.o: $(addprefix $(OUT)/kernel/%/,$(PROVIDER_UNITS:.o=.bc))
+	$(LLVM_LINK) $^ -o "$(@D)/Sm8750Cellular.bc"
+	$(DARWIN_CC) -target $*-apple-macos26.0 -ffreestanding -O2 -Werror -Wframe-larger-than=2048 -fno-unwind-tables -mno-red-zone -c "$(@D)/Sm8750Cellular.bc" -o "$@"
+
+# Shared with the IOKit archive. Retain incremental compilation products.
+.SECONDARY:
 
 # Use the provider's public kernel headers and generated IIG includes.
 iokit: $(OUT)/kernel/$(ARCH)/libSm8750CellularIOKit.a

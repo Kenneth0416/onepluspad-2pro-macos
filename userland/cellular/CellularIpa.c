@@ -40,6 +40,21 @@ static int valid(const struct cell_gsi_queue *q, size_t minimum)
 	       range(q->ring_iova, n) && range(q->pool_iova, q->pool_bytes);
 }
 
+int cell_ipa_separate(const struct cell_ipa_provider *p, const void *cpu, size_t bytes)
+{
+	if (!p || !range((uintptr_t)cpu, bytes))
+		return 0;
+	for (unsigned k = 0; k < 2; k++) {
+		const struct cell_gsi_queue *q = k ? &p->tx : &p->rx;
+		if (!range((uintptr_t)q->descriptors, q->ring_bytes) ||
+		    !range((uintptr_t)q->packets, q->pool_bytes) ||
+		    overlaps((uintptr_t)q->descriptors, q->ring_bytes, (uintptr_t)cpu, bytes) ||
+		    overlaps((uintptr_t)q->packets, q->pool_bytes, (uintptr_t)cpu, bytes))
+			return 0;
+	}
+	return 1;
+}
+
 static int distinct(const struct cell_ipa_provider *p, const struct cell_ipa *ipa)
 {
 	const struct cell_gsi_queue *a = &p->tx, *b = &p->rx;
@@ -61,6 +76,12 @@ static int distinct(const struct cell_ipa_provider *p, const struct cell_ipa *ip
 static unsigned advance(const struct cell_gsi_queue *q, unsigned slot)
 {
 	return (slot + 1) % (q->ring_bytes / CELL_GSI_ELEMENT);
+}
+
+int cell_ipa_tx_available(const struct cell_ipa *i, uint64_t generation)
+{
+	return i && i->running && i->hw.generation == generation &&
+	       advance(&i->hw.tx, i->tx.next) != i->tx.done;
 }
 
 static void post(const struct cell_gsi_queue *q, struct cell_gsi_cursor *c, unsigned length, int rx)
@@ -124,7 +145,8 @@ int cell_ipa_bind(struct cell_ipa *i, struct cell_link *link, const struct cell_
 		return -1;
 	}
 	if (needed > UINT16_MAX || !valid(&p->rx, (size_t)needed) || !valid(&p->tx, link->map.tx.bytes) ||
-	    !distinct(p, i) || p->leased(p->owner, p->generation) != 1)
+	    !distinct(p, i) || !cell_ipa_separate(p, link, sizeof *link) ||
+	    !cell_ipa_separate(p, p, sizeof *p) || p->leased(p->owner, p->generation) != 1)
 		return -1;
 	*i = (struct cell_ipa){ .hw = *p, .link = link, .consumer = consumer, .input = input, .running = 1 };
 	/* One unused slot distinguishes a full GPI queue from an empty one. */

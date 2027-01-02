@@ -51,6 +51,10 @@ enum cell_ipa_result {
 	CELL_IPA_ERROR = -1, CELL_IPA_OK, CELL_IPA_FULL, CELL_IPA_DROPPED, CELL_IPA_OBSOLETE
 };
 
+/* CPU scratch and packet descriptors must never alias an active DMA region. */
+int cell_ipa_separate(const struct cell_ipa_provider *hw, const void *cpu, size_t bytes);
+int cell_ipa_tx_available(const struct cell_ipa *ipa, uint64_t generation);
+
 /* Serialized with the MAP owner. The platform supplies a stable completed
  * GPI event, never a pointer to a live event ring slot. Stop before unmap. */
 int cell_ipa_bind(struct cell_ipa *ipa, struct cell_link *link, const struct cell_ipa_provider *hw,

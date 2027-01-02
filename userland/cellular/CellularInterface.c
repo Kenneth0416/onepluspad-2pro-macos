@@ -176,7 +176,9 @@ errno_t cell_interface_activate_ipa(struct cell_interface *nic, struct cell_ip_p
 {
 	if (!nic || !nic->ifp || !hw || nic->ops.submit || nic->port.link ||
 	    nic->generation != hw->generation || !cell_map_active(nic->link, nic->generation) ||
-	    slots < nic->link->map.rx.packets || !storage || !views)
+	    slots < nic->link->map.rx.packets || slots > SIZE_MAX / sizeof *views ||
+	    !cell_ipa_separate(hw, nic, sizeof *nic) || !cell_ipa_separate(hw, storage, bytes) ||
+	    !cell_ipa_separate(hw, views, slots * sizeof *views))
 		return EINVAL;
 	if (cell_ipa_bind(&nic->ipa, nic->link, hw, nic, receive_map))
 		return ENETDOWN;

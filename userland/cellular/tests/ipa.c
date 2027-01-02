@@ -59,19 +59,25 @@ void exercise_ipa(struct cell_link *link, uint64_t generation)
 	uint8_t map[32];
 	size_t n = cell_map_encode(link, epoch, &packet, 1, map, sizeof map);
 	assert(n == 24);
+	assert(!cell_ipa_separate(&hw, tx + 63, 1));
+	assert(!cell_ipa_separate(&hw, in[3] + 9215, 1));
+	assert(cell_ipa_separate(&hw, map, n));
 	hw.rx.pool_iova = hw.tx.pool_iova;
 	assert(cell_ipa_bind(&ipa, link, &hw, link, consume) < 0 && !rx_wp);
 	hw.rx.pool_iova = 0x20000;
 	assert(!cell_ipa_bind(&ipa, link, &hw, link, consume));
 	assert(rx_wp == 0x2030 && rx[2] == 2 && rx[9] == 36 && rx[13] == 3 && rx[14] == 2);
+	assert(cell_ipa_tx_available(&ipa, epoch) && !cell_ipa_tx_available(&ipa, 0));
 	assert(cell_ipa_submit(&ipa, 0, map, n) == CELL_IPA_OBSOLETE);
 	assert(cell_ipa_submit(&ipa, epoch, map, n - 1) == CELL_IPA_DROPPED && !tx_wp);
 	for (unsigned k = 0; k < 3; k++)
 		assert(cell_ipa_submit(&ipa, epoch, map, n) == CELL_IPA_OK && !memcmp(out[k], map, n));
 	assert(cell_ipa_submit(&ipa, epoch, map, n) == CELL_IPA_FULL);
+	assert(!cell_ipa_tx_available(&ipa, epoch));
 	assert(tx_wp == 0x1030 && tx[2] == 1 && tx[8] == n && tx[13] == 2 && tx[14] == 2);
 	uint8_t evt[16] = { [1] = 0x10,[11] = 2,[14] = 0x22,[15] = 3 };
 	assert(cell_ipa_complete(&ipa, epoch, evt) == CELL_IPA_OK);
+	assert(cell_ipa_tx_available(&ipa, epoch));
 	assert(cell_ipa_submit(&ipa, epoch, map, n) == CELL_IPA_OK && tx_wp == 0x1000);
 	evt[1] = 0x20;
 	evt[15] = 4;
