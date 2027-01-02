@@ -278,6 +278,11 @@ enum cell_mpss_state cell_mpss_drain(struct cell_mpss *m)
 			cell_control_lost(&m->link, i);
 			continue;
 		}
+		struct cell_control *c = m->link.control;
+		if (c->can_send && c->can_send(c->context, (enum cell_source)i, a->tid, a->message) != 1) {
+			cell_control_expire(&m->link, (enum cell_source)i, a->tid);
+			continue;
+		}
 		int sent = qcom_glink_send(m->edge, m->channel, a->frame, a->queued);
 		if (sent == QcomGlinkAgain)
 			return CELL_MPSS_BLOCKED;

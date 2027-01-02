@@ -87,6 +87,24 @@ static void changed(void *context, enum cell_source source, enum cell_control_ev
 		s->consumer.changed(s->consumer.owner, &r);
 }
 
+static int can_send(void *context, enum cell_source source, uint16_t tid, uint16_t message)
+{
+	const struct cell_service *s = context;
+	if (source == CELL_NAS)
+		return !s->suspended;
+	if (!ready(s))
+		return 0;
+	if (source == CELL_WMS)
+		return s->sms.waiting == tid && s->sms.message == message &&
+		       (message != CELL_WMS_SEND || cell_sms_ready(&s->link->status));
+	if (source != CELL_VOICE || s->voice.waiting != tid || s->voice.message != message)
+		return 0;
+	if (message != CELL_VOICE_DIAL)
+		return 1;
+	struct cell_voice_capability cap = cell_voice_service(&s->link->status);
+	return cap.ims || cap.circuit;
+}
+
 int cell_service_open(struct cell_service *s, struct cell_link *link, struct cell_mpss *m,
 		      const struct cell_consumer *consumer)
 {
@@ -95,6 +113,7 @@ int cell_service_open(struct cell_service *s, struct cell_link *link, struct cel
 	    consumer->capacity > SIZE_MAX / sizeof s->single)
 		return -1;
 	s->control.notify = changed;
+	s->control.can_send = can_send;
 	s->control.context = s;
 	if (m ? cell_mpss_control(m, &s->control) : cell_control_attach(link, &s->control))
 		return -1;

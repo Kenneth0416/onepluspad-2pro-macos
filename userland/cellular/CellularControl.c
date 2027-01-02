@@ -57,7 +57,7 @@ int cell_control_attach(struct cell_link *link, struct cell_control *c)
 {
 	if (!link || !c || !link->router.send || link->control)
 		return -1;
-	*c = (struct cell_control){ .notify = c->notify, .context = c->context };
+	*c = (struct cell_control){ .notify = c->notify, .context = c->context, .can_send = c->can_send };
 	link->control = c;
 	return 0;
 }

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-#include "CellularMpssEdge.h"
+#include "CellularRuntime.h"
 #include <assert.h>
 #include <string.h>
 
@@ -27,6 +27,33 @@ static int ring(void *owner, uint32_t client, uint32_t signal)
 	assert(owner == &edge && client == 2 && signal == 0);
 	calls++;
 	return fail;
+}
+
+static int reject(void *owner, enum cell_wds_action action, uint64_t g)
+{
+	(void)owner;
+	(void)action;
+	(void)g;
+	assert(0 && "unsolicited bearer action");
+	return 0;
+}
+
+static int configure(void *owner, const struct cell_ip_settings *ip)
+{
+	(void)owner;
+	(void)ip;
+	return -1;
+}
+
+static void revoke(void *owner, uint64_t g)
+{
+	(void)owner;
+	(void)g;
+}
+
+static void change(void *owner, const struct cell_completion *result)
+{
+	assert(owner == &edge && result);
 }
 
 int main(void)
@@ -95,4 +122,39 @@ int main(void)
 	cell_mpss_edge_close(&edge, 1);
 	fail = 1;
 	assert(cell_mpss_edge_poll(&edge, 2) == CELL_MPSS_ERROR && !edge.client.channel && d[1] == 8);
+
+	static struct cell_runtime runtime;
+	struct cell_wds_provider provider = { &edge, reject };
+	fail = 0;
+	memset(d, 0, 32);
+	p.generation = ++generation;
+	p.pump = NULL;
+	struct cell_runtime_config c = { .platform = p, .route = r, .wda_port = 70,
+		.wda_instance = 6, .voice_instance = 7, .request_timeout = 30,
+		.data = { .provider = &provider, .target = { 4,1,9,CELL_MAP_IPV4 },
+			.rx = { 4096,1,CELL_MAP_ALIGN4 }, .tx = { 4096,1,CELL_MAP_ALIGN4 },
+			.timeout = 60, .reconnect = 1, .configure = configure, .revoke = revoke },
+		.consumer = { .owner = &edge, .changed = change } };
+	assert(!cell_runtime_open(&runtime, &c, storage, sizeof storage));
+	assert(cell_runtime_poll(&runtime, 3, 0) == CELL_MPSS_DOWN);
+	assert(cell_runtime_delay(&runtime, 0) == UINT64_MAX);
+	d[0] = d[1];
+	d[3] = 24;
+	assert(cell_runtime_poll(&runtime, 3, 1) == CELL_MPSS_DOWN);
+	d[0] = d[1];
+	rx[6] = QCOM_GLINK_OPEN_ACK | (uint32_t)runtime.edge.client.channel->lcid << 16;
+	d[3] = 48;
+	assert(cell_runtime_poll(&runtime, 3, 2) == CELL_MPSS_READY);
+	assert(runtime.pumped && runtime.wda.link && runtime.service.link == runtime.wda.link);
+	assert(!cell_uplink_connect(&runtime.data, 2) && cell_runtime_delay(&runtime, 4) == 58);
+	cell_runtime_sleep(&runtime, 2);
+	assert(!runtime.paused);
+	cell_runtime_sleep(&runtime, 3);
+	assert(runtime.paused && runtime.service.suspended);
+	assert(!cell_runtime_wake(&runtime, 3, 7));
+	assert(cell_runtime_poll(&runtime, 3, 67) == CELL_MPSS_READY);
+	assert(runtime.data.phase == CELL_LINK_FAILED);
+	cell_runtime_close(&runtime, 3);
+	assert(!runtime.platform.owner && !runtime.service.link && !runtime.wda.link);
+	assert(cell_runtime_open(&runtime, &c, storage, sizeof storage) < 0);
 }

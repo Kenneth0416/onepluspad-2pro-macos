@@ -34,6 +34,8 @@ struct cell_control {
 	enum cell_result signal_state;
 	cell_control_fn notify;
 	void *context;
+	/* Optional final check when a queued request gets a GLINK TX intent. */
+	int (*can_send)(void *context, enum cell_source source, uint16_t tid, uint16_t message);
 };
 
 /* Serial owner only. The request ID is for the immediately following submission.
