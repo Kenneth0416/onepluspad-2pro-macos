@@ -9,6 +9,19 @@ static uint8_t storage[CELL_MPSS_INTENT_BYTES];
 static struct cell_mpss_edge edge;
 static unsigned calls, pumps, fail;
 static uint64_t generation = 1;
+static int locked, grants;
+static int acquire(void)
+{
+	assert(!locked);
+	if (!grants)
+		return 0;
+	return locked = 1;
+}
+static void release(void)
+{
+	assert(locked);
+	locked = 0;
+}
 
 static uint32_t *item(unsigned id, unsigned bytes)
 {
@@ -70,10 +83,22 @@ int main(void)
 	toc[12] = 8;
 	part[0] = 0x54525024;
 	part[3] = 32;
-	uint32_t *d = item(478, 32), *tx = item(479, 16384);
-
 	assert(cell_mpss_edge_open(&edge, &p, &r, storage, sizeof storage));
+	grants = 1;
+	assert(cell_mpss_prepare(&p, acquire, release) && !locked && part[3] == 32);
 	toc[11] = part[1] = 1u << 16;
+	grants = 0;
+	assert(cell_mpss_prepare(&p, acquire, release) && !locked && part[3] == 32);
+	grants = 1;
+	part[4] = 4096;
+	assert(cell_mpss_prepare(&p, acquire, release) && !locked && part[3] == 32);
+	part[4] = part[2];
+	assert(!cell_mpss_prepare(&p, acquire, release) && !locked);
+	assert(part[3] == 32 + 48 + 16 + 16384);
+	assert(part[8] == (478u << 16 | 0xa5a5u) && part[20] == (479u << 16 | 0xa5a5u));
+	uint32_t *d = part + 12, *tx = part + 24;
+	tx[0] = 77;
+	assert(!cell_mpss_prepare(&p, acquire, release) && !locked && tx[0] == 77);
 	p.remote_pid = 2;
 	assert(cell_mpss_edge_open(&edge, &p, &r, storage, sizeof storage));
 	p.remote_pid = 1;
@@ -81,6 +106,7 @@ int main(void)
 	assert(cell_mpss_edge_open(&edge, &p, &r, storage, sizeof storage));
 	p.generation = 1;
 	d[1] = 8;
+	assert(cell_mpss_prepare(&p, acquire, release) && !locked && d[1] == 8 && tx[0] == 77);
 	assert(cell_mpss_edge_open(&edge, &p, &r, storage, sizeof storage) && d[1] == 8 && !calls);
 	d[1] = 0;
 	assert(cell_mpss_edge_open(&edge, &p, &r, storage, sizeof storage - 1));

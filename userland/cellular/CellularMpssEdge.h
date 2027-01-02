@@ -34,6 +34,12 @@ struct cell_mpss_edge {
 	uint64_t generation;
 };
 
+/* Optional cold-start preparation. A confirmed exclusive MPSS owner
+ * must supply the same local serialization and TCSR hardware mutex used
+ * by the platform's other SMEM allocators. Never resets an existing FIFO.
+ * The normal open path is lookup-only. */
+int cell_mpss_prepare(const struct cell_mpss_provider *p, int (*acquire)(void), void (*release)(void));
+
 /* Zeroed, stationary owner storage. Keep the separate local receive buffers
  * until close. Configure optional control, VOICE and WDA via edge->client
  * after open but before the first poll. Do not reenter any edge operation. */

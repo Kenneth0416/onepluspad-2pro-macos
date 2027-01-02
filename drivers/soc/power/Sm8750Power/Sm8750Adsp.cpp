@@ -381,16 +381,32 @@ void kickGlink(void *) {ring(kClientLpass, kSignalGlinkQmp);}
 void kickSmp2p() {ring(kClientLpass, kSignalSmp2p);}
 
 // ---- SMEM helpers (allocation under the TCSR hardware mutex) ----
+#if defined(SM8750_MPSS_IPCC)
+// TCSR sees all AP threads as owner 1. Serialize them before attempting
+// the hardware lock, otherwise a simultaneous MPSS allocation can enter.
+unsigned gSmemLocalOwner;
+#endif
 bool lockSmem() {
     // The mutex is held only for the few writes of one allocation by whichever processor has it; it is tried a bounded number of times.
     for (unsigned i = 0; i < 1000; ++i) {
+#if defined(SM8750_MPSS_IPCC)
+        if (__atomic_exchange_n(&gSmemLocalOwner, 1u, __ATOMIC_ACQUIRE)) { IODelay(10); continue; }
+#endif
         wr(gMutex, 0, 1);
         if (rd(gMutex, 0) == 1) return true;
+#if defined(SM8750_MPSS_IPCC)
+        __atomic_store_n(&gSmemLocalOwner, 0u, __ATOMIC_RELEASE);
+#endif
         IODelay(10);
     }
     return false;
 }
-void unlockSmem() {wr(gMutex, 0, 0);}
+void unlockSmem() {
+    wr(gMutex, 0, 0);
+#if defined(SM8750_MPSS_IPCC)
+    __atomic_store_n(&gSmemLocalOwner, 0u, __ATOMIC_RELEASE);
+#endif
+}
 int allocItemIn(const QcomSmemPartition &part, uint16_t item, uint32_t size) {
     if (!lockSmem()) return -16;
     const int rc = qcom_smem_alloc(&gSmem, &part, item, size);
@@ -880,7 +896,8 @@ bool enableDoorbells() {
     // MPSS client enables its GLINK signal. No second SPI attachment.
     cell_mailbox_init(&gSmem,
         [](uint32_t id, int enable) { wr(gIpcc, enable ? kIpccRecvEnable : kIpccRecvDisable, id); },
-        [](uint32_t id) { wr(gIpcc, kIpccSend, id); });
+        [](uint32_t id) { wr(gIpcc, kIpccSend, id); },
+        []() { return lockSmem() ? 1 : 0; }, unlockSmem);
 #endif
     erhai_adsp_publish_irq(true, kIpccSpi);
     return true;

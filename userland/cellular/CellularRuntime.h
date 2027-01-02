@@ -17,6 +17,7 @@ struct cell_runtime_config {
 	struct cell_consumer consumer;
 	uint32_t events; /* Optional CELL_EVENTS_* status subscriptions. */
 	uint64_t request_timeout; /* same monotonic clock units as data.timeout */
+	uint8_t prepare_smem; /* mailbox only, opt in on confirmed cold boot */
 };
 struct cell_runtime_watch {
 	uint64_t since;

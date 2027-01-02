@@ -9,6 +9,8 @@ static struct {
 	QcomSmem region;
 	void (*gate)(uint32_t, int);
 	void (*ring)(uint32_t);
+	int (*acquire)(void);
+	void (*release)(void);
 	unsigned state, readers;
 	struct cell_controller *controller;
 	struct cell_mpss_provider source;
@@ -30,13 +32,16 @@ static unsigned state(void)
 	return __atomic_load_n(&box.state, __ATOMIC_SEQ_CST);
 }
 
-void cell_mailbox_init(const QcomSmem *region, void (*gate)(uint32_t, int), void (*ring)(uint32_t))
+void cell_mailbox_init(const QcomSmem *region, void (*gate)(uint32_t, int), void (*ring)(uint32_t),
+		       int (*acquire)(void), void (*release)(void))
 {
 	if (!region || !region->base || !region->size || !gate || !ring || !take(DOWN, INITIALIZING))
 		return;
 	box.region = *region;
 	box.gate = gate;
 	box.ring = ring;
+	box.acquire = acquire;
+	box.release = release;
 	set_state(AVAILABLE);
 }
 
@@ -87,7 +92,9 @@ static void unbind(void)
 int cell_mailbox_open(struct cell_controller *c, const struct cell_runtime_config *config,
 		      void (*notify)(void *, uint64_t), uint8_t *intents, size_t bytes)
 {
-	if (!c || !config || !config->platform.owner || !config->platform.generation ||
+	if (!c || !c->lock || c->closing || c->leased || c->runtime.platform.owner ||
+	    !config || !config->platform.owner || config->platform.generation <= c->runtime.edge.generation ||
+	    !intents || bytes < CELL_MPSS_INTENT_BYTES || !config->request_timeout ||
 	    !config->platform.active || !notify)
 		return EINVAL;
 	if (!take(AVAILABLE, OPENING))
@@ -101,6 +108,10 @@ int cell_mailbox_open(struct cell_controller *c, const struct cell_runtime_confi
 		.remote_pid = CELL_MPSS_PID, .ipcc_client = CELL_MPSS_IPCC_CLIENT,
 		.ipcc_signal = CELL_MPSS_IPCC_SIGNAL, .active = active, .ring = send_signal, .pump = pump
 	};
+	if (config->prepare_smem && cell_mpss_prepare(&r.platform, box.acquire, box.release)) {
+		unbind();
+		return EBUSY;
+	}
 	int error = cell_controller_open(c, &r, intents, bytes);
 	if (error) {
 		unbind();

@@ -19,6 +19,53 @@ static int active(const struct cell_mpss_provider *p)
 	return p->active && p->active(p->owner, p->generation) == 1;
 }
 
+/* qcom_glink_smem.c:316-355 reserves only the descriptor and AP TX
+ * FIFO. The modem publishes RX. Preflight both allocations under the
+ * SMEM lock. No reset, global partition fallback or deletion on failure. */
+static int reserve(const QcomSmem *s)
+{
+	QcomSmemPartition part;
+	uint32_t desc = 0, tx = 0, rx = 0, db = 0, tb = 0, rb = 0;
+	if (qcom_smem_partition(s, QCOM_SMEM_HOST_APPS, CELL_MPSS_PID, &part))
+		return -1;
+	int d = qcom_smem_find(s, &part, DESCRIPTOR, &desc, &db);
+	int t = qcom_smem_find(s, &part, TX_FIFO, &tx, &tb);
+	int r = qcom_smem_find(s, &part, RX_FIFO, &rx, &rb);
+	if ((d && d != QcomSmemMissing) || (t && t != QcomSmemMissing) ||
+	    (r && r != QcomSmemMissing) || (d && (!t || !r)))
+		return -1;
+	/* An existing descriptor may belong to a running remote. Never
+	 * adopt old host positions or publish missing buffers into a live ring. */
+	if ((!d && (db != 32 || (desc & 7) || qcom_smem_read32(s, desc) ||
+		    qcom_smem_read32(s, desc + 4) || qcom_smem_read32(s, desc + 8) ||
+		    (t && qcom_smem_read32(s, desc + 12)))) ||
+	    (!t && (tb != TX_BYTES || (tx & 7) || overlaps(tx, tb, desc, db))) ||
+	    (!r && (!rb || (rx & 7) || (rb & 7) || overlaps(rx, rb, desc, db) ||
+		    (!t && overlaps(rx, rb, tx, tb)))))
+		return -1;
+	/* QcomSmem.c: ENTRY=16. Both payload lengths are already 8-byte aligned. */
+	uint32_t start = qcom_smem_read32(s, part.offset + 12);
+	uint32_t end = qcom_smem_read32(s, part.offset + 16);
+	uint32_t space = (d ? 16 + 32 : 0) + (t ? 16 + TX_BYTES : 0);
+	if ((start & 7) || start > end || end > part.size || end - start < space)
+		return -1;
+	if ((d && qcom_smem_alloc(s, &part, DESCRIPTOR, 32)) ||
+	    (t && qcom_smem_alloc(s, &part, TX_FIFO, TX_BYTES)))
+		return -1;
+	return 0;
+}
+
+int cell_mpss_prepare(const struct cell_mpss_provider *p, int (*acquire)(void), void (*release)(void))
+{
+	if (!p || !p->owner || !p->generation || !p->smem.base || ((uintptr_t)p->smem.base & 7) ||
+	    p->remote_pid != CELL_MPSS_PID || p->ipcc_client != CELL_MPSS_IPCC_CLIENT ||
+	    p->ipcc_signal != CELL_MPSS_IPCC_SIGNAL || !acquire || !release || !active(p) || acquire() != 1)
+		return -1;
+	int rc = active(p) ? reserve(&p->smem) : -1;
+	release();
+	return rc;
+}
+
 static void kick(void *context)
 {
 	struct cell_mpss_edge *e = context;

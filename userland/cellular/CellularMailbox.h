@@ -11,7 +11,8 @@ extern "C" {
 
 /* Shared IPCC has one interrupt owner. It keeps its own mappings and
  * accepts only the MPSS GLINK doorbell. No address is supplied by a client. */
-void cell_mailbox_init(const QcomSmem *region, void (*gate)(uint32_t, int), void (*ring)(uint32_t));
+void cell_mailbox_init(const QcomSmem *region, void (*gate)(uint32_t, int), void (*ring)(uint32_t),
+		       int (*acquire)(void), void (*release)(void));
 int cell_mailbox_irq(uint32_t id);
 
 struct cell_controller;
