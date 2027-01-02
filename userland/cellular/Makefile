@@ -4,8 +4,9 @@ OUT ?= build
 QRTR := $(CORE)/drivers/soc/power/Sm8750Power
 SOURCES := Cellular.c CellularControl.c CellularWda.c CellularMux.c CellularUplink.c CellularWDS.c CellularGlink.c CellularMpssEdge.c CellularMap.c $(QRTR)/QcomSmem.c $(QRTR)/QcomQrtr.c $(QRTR)/QcomGlink.c
 UNITS := $(notdir $(SOURCES:.c=.o))
-USER_SOURCES := $(SOURCES) CellularSms.c
-USER_UNITS := $(UNITS) CellularSms.o
+USER_SOURCES := $(SOURCES) CellularSms.c CellularWms.c CellularVoice.c CellularInbox.c CellularService.c
+USER_UNITS := $(notdir $(USER_SOURCES:.c=.o))
+USER_HEADERS := CellularSms.h CellularWms.h CellularWmsInternal.h CellularVoice.h CellularInbox.h CellularService.h
 HEADERS := Cellular.h CellularControl.h CellularWda.h CellularMux.h CellularUplink.h CellularWDS.h CellularWDSInternal.h CellularGlink.h CellularMpssEdge.h CellularMap.h $(QRTR)/QcomSmem.h $(QRTR)/QcomQrtr.h $(QRTR)/QcomGlink.h
 FLAGS := -std=c11 -Wall -Wextra -Werror -I$(QRTR) -I.
 DARWIN_CC ?= clang
@@ -41,7 +42,7 @@ cross: $(OUT)/arm64e/libSm8750Cellular.a $(OUT)/arm64/$(NAME)
 
 # Compile the portable client and its existing transports once per architecture.
 define compile_unit
-$(OUT)/%/$(notdir $(1:.c=.o)): $(1) $(HEADERS) CellularSms.h
+$(OUT)/%/$(notdir $(1:.c=.o)): $(1) $(HEADERS) $(USER_HEADERS)
 	mkdir -p "$$(@D)"
 	$$(DARWIN_CC) -target $$*-apple-macos14.0 -ffreestanding -O2 $$(FLAGS) -c $$< -o "$$@"
 endef
@@ -96,6 +97,16 @@ test:
 	"$(OUT)/tests/status"
 	$(CC) $(HOST_FLAGS) CellularSms.c tests/sms.c -o "$(OUT)/tests/sms"
 	"$(OUT)/tests/sms"
+	$(CC) $(HOST_FLAGS) CellularSms.c CellularWms.c tests/wms.c -o "$(OUT)/tests/wms"
+	"$(OUT)/tests/wms"
+	$(CC) $(HOST_FLAGS) CellularVoice.c tests/voice.c -o "$(OUT)/tests/voice"
+	"$(OUT)/tests/voice"
+	$(CC) $(HOST_FLAGS) $(USER_SOURCES) tests/service.c -o "$(OUT)/tests/service"
+	"$(OUT)/tests/service"
+	$(CC) $(HOST_FLAGS) CellularInbox.c CellularSms.c CellularWms.c tests/inbox.c -o "$(OUT)/tests/inbox"
+	"$(OUT)/tests/inbox"
+	$(CC) $(HOST_FLAGS) CellularSms.c CellularWms.c tests/receipts.c -o "$(OUT)/tests/receipts"
+	"$(OUT)/tests/receipts"
 	$(CC) $(HOST_FLAGS) $(SOURCES) tests/glink.c -o "$(OUT)/tests/glink"
 	"$(OUT)/tests/glink"
 	$(CC) $(HOST_FLAGS) $(SOURCES) tests/edge.c -o "$(OUT)/tests/edge"

@@ -23,6 +23,15 @@ struct cell_sms_target {
 	uint8_t first_mr, concat_ref; /* assigned by the caller */
 };
 
+/* TS 23.040 SMS-STATUS-REPORT for an ordinary SUBMIT. Timestamps are
+ * UTC Unix seconds, resolving two-digit years to 2000 through 2099.
+ * recipient contains the complete counted international address field. */
+struct cell_sms_report {
+	uint64_t submitted, discharged;
+	uint8_t recipient[10], mr, status;
+};
+int cell_sms_report(const struct cell_sms_tpdu *tpdu, struct cell_sms_report *out);
+
 /* Snapshot only. No packet-data connection required or delivery implied. */
 int cell_sms_ready(const struct cell_status *status);
 
@@ -31,6 +40,16 @@ int cell_sms_ready(const struct cell_status *status);
  * the result. Zero return rejects the whole operation without writing. */
 size_t cell_sms_encode(const struct cell_sms_target *target, const uint16_t *text,
 		       size_t units, struct cell_sms_tpdu *submit, size_t slots);
+/* Validate one plain DELIVER, including text and a possible concat UDH. */
+int cell_sms_part(const struct cell_sms_tpdu *part, uint8_t *count, uint8_t *sequence);
+enum cell_sms_collect_result {
+	CELL_SMS_REJECTED, CELL_SMS_PART, CELL_SMS_COMPLETE, CELL_SMS_DUPLICATE
+};
+/* One caller-owned group per subscription and origin/reference. Start at
+ * used=0. Owner clears parts on completion, expiry or subscription loss. */
+enum cell_sms_collect_result cell_sms_collect(struct cell_sms_tpdu *parts, size_t *used,
+					      size_t capacity, const struct cell_sms_tpdu *part);
+
 /* One complete SMS-DELIVER group from one subscription, in any order.
  * Returns the text length. No addresses or timestamps are returned. */
 size_t cell_sms_decode(const struct cell_sms_tpdu *deliver, size_t count,

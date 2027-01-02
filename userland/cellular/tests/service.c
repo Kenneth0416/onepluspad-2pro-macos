@@ -1,0 +1,163 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+#include "CellularService.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+static struct cell_link link;
+static struct cell_service service;
+static struct cell_completion last;
+static struct cell_wms_receipt ack[2];
+static QcomQrtr peer;
+static uint8_t wire[512];
+static uint32_t bytes, received;
+enum { LOCAL = 7, PEER = 9, FIRST = 60, SMS = 81, VOICE = 82 };
+
+static int output(void *ctx, const uint8_t *frame, uint32_t n)
+{
+	(void)ctx;
+	assert(n <= sizeof wire);
+	memcpy(wire, frame, n);
+	bytes = n;
+	return 0;
+}
+
+static int input(void *ctx, const uint8_t *frame, uint32_t n)
+{
+	(void)ctx;
+	return cell_receive(&link, frame, n);
+}
+
+static void change(void *owner, const struct cell_completion *result)
+{
+	assert(owner == &service);
+	last = *result;
+}
+
+static int accept(void *owner, const struct cell_wms_event *event)
+{
+	assert(owner == &service && event->kind == CELL_WMS_DELIVER);
+	uint16_t text;
+	assert(cell_sms_decode(&event->part, 1, &text, 1) == 1 && text == 0x6c34);
+	received++;
+	return event->transaction_id != 3;
+}
+
+static uint64_t now(void *owner)
+{
+	(void)owner;
+	return 1735689600ULL;
+}
+
+static int delivery(void *owner, const struct cell_delivery_result *r)
+{
+	assert(owner == &service && r->job == 87 && r->overall == CELL_DELIVERY_RECEIVED);
+	return 1;
+}
+
+static int message(void *owner, const struct cell_wms_event *e, const uint16_t *text, size_t units)
+{
+	assert(units == 1 && text[0] == 0x6c34);
+	return accept(owner, e);
+}
+
+static void answer(unsigned source, unsigned id, uint16_t tid)
+{
+	uint8_t message[] = { 2, tid, tid >> 8, id, 0, 7, 0, 2, 4, 0, 0, 0, 0, 0 };
+	assert(tid && wire[12] == FIRST + source && wire[QCOM_QRTR_HEADER + 3] == id);
+	assert(!qcom_qrtr_send_data(&peer, source == CELL_WMS ? SMS : VOICE,
+				    LOCAL, FIRST + source, message, sizeof message));
+	assert(last.transaction == tid && last.event == CELL_REPLY);
+}
+
+int main(void)
+{
+	const uint32_t ids[CELL_SOURCES] = { 1, 2, 3, 4, 5 };
+	struct cell_consumer c = { &service, ack, 2, change, accept, delivery };
+	assert(!cell_start(&link, output, NULL, LOCAL, FIRST, ids));
+	assert(!cell_watch_voice(&link, 6));
+	assert(!cell_service_open(&service, &link, NULL, &c));
+	qcom_qrtr_init(&peer, PEER, input, NULL);
+	assert(!qcom_qrtr_receive(&peer, wire, bytes));
+	assert(!qcom_qrtr_add_service(&peer, 5, 4, SMS, NULL, NULL));
+	assert(!qcom_qrtr_add_service(&peer, 9, 6, VOICE, NULL, NULL));
+	assert(!cell_service_watch(&service, CELL_WMS, CELL_WMS_REPORT, 1));
+	/* Other clients already supplied an attached subscription. */
+	link.status.source[CELL_UIM] = link.status.source[CELL_NAS] = CELL_VALID;
+	link.status.sim = SIM_READY;
+	link.status.serving.registration = REG_REGISTERED;
+	uint8_t status[] = { 4, 0, 0, 0x4b, 0, 4, 0, 1, 1, 0, 4 };
+	assert(!qcom_qrtr_send_data(&peer, SMS, LOCAL, FIRST + CELL_WMS, status, sizeof status));
+	assert(cell_sms_ready(&link.status));
+	answer(CELL_WMS, 1, cell_service_watch(&service, CELL_WMS, 1, 1));
+	assert(service.listening);
+	uint16_t text[71];
+	for (unsigned i = 0; i < 71; i++)
+		text[i] = 0x6c34;
+	struct cell_sms_tpdu segments[2], empty[2] = { 0 };
+	const struct cell_sms_target to = { "+12025550123", 12, 1, 2 };
+	assert(!cell_service_send(&service, &to, text, 71, segments, 2, 0));
+	uint16_t first = cell_service_send(&service, &to, text, 71, segments, 2, 1);
+	assert(first && service.sms.count == 2 && bytes > 160);
+	uint8_t mt[] = { 4,0,0,1,0,32,0, 0x11,29,0,0,3,0,0,0,6,21,0,
+		0,11,0x91,0x21,0x20,0x55,0x05,0x21,0xf3,0,8,0x52,0x10,0x10,0,0,0,0,2,0x6c,0x34 };
+	for (unsigned id = 3; id; id--) {
+		mt[11] = (uint8_t)id;
+		assert(!qcom_qrtr_send_data(&peer, SMS, LOCAL, FIRST + CELL_WMS, mt, sizeof mt));
+	}
+	assert(received == 3 && service.count == 2 && !cell_service_pump(&service));
+	answer(CELL_WMS, 0x20, first);
+	assert(last.sms == CELL_WMS_MORE);
+	for (unsigned id = 2; id; id--) {
+		assert(cell_service_pump(&service) == 1 && wire[QCOM_QRTR_HEADER + 10] == id);
+		answer(CELL_WMS, CELL_WMS_ACK, service.sms.waiting);
+	}
+	assert(cell_service_pump(&service) == 1);
+	assert(service.sms.waiting != first);
+	answer(CELL_WMS, 0x20, service.sms.waiting);
+	assert(last.sms == CELL_WMS_ACCEPTED && service.sms.accepted == 2 && !service.sms.parts);
+	assert(!memcmp(segments, empty, sizeof empty));
+	struct cell_delivery_entry entry;
+	struct cell_delivery_tracker t = { .entries = &entry, .capacity = 1, .lifetime = 60, .now = now };
+	uint16_t tracked = cell_service_send_tracked(&service, &to, text, 1, segments, 2, 1, &t, 87);
+	assert(tracked && (wire[QCOM_QRTR_HEADER + QCOM_QMI_HEADER + 7] & 0x20));
+	uint8_t accepted[] = { 2,tracked,tracked >> 8,0x20,0,12,0,2,4,0,0,0,0,0,1,2,0,1,0 };
+	uint8_t report[] = { 4,0,0,1,0,36,0,0x11,33,0,0,4,3,2,1,6,25,0,
+		6,1,11,0x91,0x21,0x20,0x55,0x05,0x21,0xf3,
+		0x52,0x10,0x10,0,0,0,0,0x52,0x10,0x10,0,0,0,0,0 };
+	assert(!qcom_qrtr_send_data(&peer, SMS, LOCAL, FIRST + CELL_WMS, accepted, sizeof accepted));
+	assert(!qcom_qrtr_send_data(&peer, SMS, LOCAL, FIRST + CELL_WMS, report, sizeof report));
+	assert(entry.state == CELL_DELIVERY_RECEIVED && service.count == 1);
+	assert(cell_service_pump(&service) == 1);
+	answer(CELL_WMS, CELL_WMS_ACK, service.sms.waiting);
+	uint8_t call[] = { 4,0,0,0x2e,0,11,0, 1,8,0,1, 7,2,2,2,4,0,0 };
+	assert(!qcom_qrtr_send_data(&peer, VOICE, LOCAL, FIRST + CELL_VOICE, call, sizeof call));
+	assert(service.voice.valid && service.voice.count == 1);
+	uint64_t rev = service.voice.revision;
+	assert(!cell_service_action(&service, rev - 1, 7, CELL_VOICE_ANSWER, 1));
+	uint16_t tid = cell_service_action(&service, rev, 7, CELL_VOICE_ANSWER, 1);
+	assert(tid && !service.voice.valid);
+	cell_control_expire(&link, CELL_VOICE, tid);
+	assert(last.event == CELL_UNCERTAIN && !service.voice.waiting);
+	assert(cell_service_send(&service, &to, text, 71, segments, 2, 1));
+	cell_service_pause(&service);
+	assert(!service.voice.valid && !service.sms.parts && !memcmp(segments, empty, sizeof empty));
+	assert(!cell_service_calls(&service));
+	cell_service_resume(&service);
+	struct cell_inbox_group group[2];
+	uint16_t decoded[80];
+	struct cell_inbox_config config = {
+		.groups = group, .capacity = 2, .parts = segments, .slots = 2,
+		.text = decoded, .units = 80, .lifetime = 60, .now = now, .accept = message, .context = &service
+	};
+	assert(!cell_service_inbox(&service, &config));
+	answer(CELL_WMS, 1, cell_service_watch(&service, CELL_WMS, 1, 1));
+	assert(!qcom_qrtr_send_data(&peer, SMS, LOCAL, FIRST + CELL_WMS, mt, sizeof mt));
+	assert(received == 4 && service.count == 1);
+	assert(cell_service_calls(&service));
+	cell_service_close(&service);
+	assert(!link.control && !service.link && !memcmp(segments, empty, sizeof empty));
+	cell_stop(&link);
+	puts("QRTR service: outbound segments, inbound receipts, call revision and suspension passed");
+	return 0;
+}
