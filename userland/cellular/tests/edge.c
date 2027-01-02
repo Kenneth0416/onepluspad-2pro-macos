@@ -154,7 +154,9 @@ int main(void)
 	assert(!cell_runtime_wake(&runtime, 3, 7));
 	assert(cell_runtime_poll(&runtime, 3, 67) == CELL_MPSS_READY);
 	assert(runtime.data.phase == CELL_LINK_FAILED);
+	runtime.data.generation = 13;
 	cell_runtime_close(&runtime, 3);
+	assert(runtime.edge.client.map_generation == 13);
 	assert(!runtime.platform.owner && !runtime.service.link && !runtime.wda.link);
 	assert(cell_runtime_open(&runtime, &c, storage, sizeof storage) < 0);
 }

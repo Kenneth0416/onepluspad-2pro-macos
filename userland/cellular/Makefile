@@ -24,10 +24,16 @@ HOST_FLAGS := $(FLAGS) -g -O1 -fsanitize=address,undefined -fno-sanitize-recover
 macos:
 	mkdir -p "$(OUT)/macos-$(ARCH)"
 	$(DARWIN_CC) -arch $(ARCH) -mmacosx-version-min=14.0 -isysroot "$(SDKROOT)" \
-		$(FLAGS) -D_DARWIN_C_SOURCE -O2 -dynamiclib $(USER_SOURCES) CellularNetwork.c CellularAddress.c CellularConfig.c \
+		$(FLAGS) -D_DARWIN_C_SOURCE -fblocks -O2 -dynamiclib $(USER_SOURCES) CellularNetwork.c CellularAddress.c CellularConfig.c \
 		-framework CoreFoundation -framework SystemConfiguration \
 		-Wl,-dead_strip,-install_name,@rpath/$(NAME) -Wl,-exported_symbol,'_cell_*' \
 		-o "$(OUT)/macos-$(ARCH)/$(NAME)"
+	$(DARWIN_CC) -arch $(ARCH) -mmacosx-version-min=14.0 -isysroot "$(SDKROOT)" \
+		$(FLAGS) -D_DARWIN_C_SOURCE -fblocks -O2 -Wl,-dead_strip CellularNetd.c \
+		CellularNetwork.c CellularAddress.c CellularConfig.c $(SOURCES) \
+		-framework CoreFoundation -framework SystemConfiguration \
+		-o "$(OUT)/macos-$(ARCH)/org.pjz110.cellular.network"
+	cp org.pjz110.cellular.network.plist "$(OUT)/macos-$(ARCH)/"
 
 # A Darwin libc include tree enables the address adapter in SDK-free builds.
 ifneq ($(strip $(DARWIN_INCLUDES)),)
@@ -63,17 +69,20 @@ $(OUT)/kernel/%/libSm8750CellularMPSS.a: $(SOURCES) $(HEADERS)
 # Optional raw-IP provider. XNU marks the network extension KPIs deprecated.
 bsd: $(OUT)/kernel/$(ARCH)/libSm8750CellularBSD.a
 
-$(OUT)/kernel/%/libSm8750CellularBSD.a: $(OUT)/kernel/%/libSm8750CellularMPSS.a CellularBSD.c CellularBSD.h CellularInterface.c CellularInterface.h CellularIpa.c CellularIpa.h
+$(OUT)/kernel/%/libSm8750CellularBSD.a: $(OUT)/kernel/%/libSm8750CellularMPSS.a CellularBSD.c CellularBSD.h CellularInterface.c CellularInterface.h CellularIpa.c CellularIpa.h CellularHost.c CellularHost.h
 	$(DARWIN_CC) -target $*-apple-macos26.0 -ffreestanding -DKERNEL -O2 $(FLAGS) \
 		-fblocks -Wframe-larger-than=2048 -Wno-deprecated-declarations $(KERNEL_CPPFLAGS) \
 		-c CellularBSD.c -o "$(@D)/CellularBSD.o"
+	$(DARWIN_CC) -target $*-apple-macos26.0 -ffreestanding -DKERNEL -O2 $(FLAGS) \
+		-fblocks -Wframe-larger-than=2048 -Wno-deprecated-declarations $(KERNEL_CPPFLAGS) \
+		-c CellularHost.c -o "$(@D)/CellularHost.o"
 	$(DARWIN_CC) -target $*-apple-macos26.0 -ffreestanding -DKERNEL -O2 $(FLAGS) \
 		-fblocks -Wframe-larger-than=2048 -Wno-deprecated-declarations $(KERNEL_CPPFLAGS) \
 		-c CellularInterface.c -o "$(@D)/CellularInterface.o"
 	$(DARWIN_CC) -target $*-apple-macos26.0 -ffreestanding -DKERNEL -O2 $(FLAGS) \
 		-Wframe-larger-than=2048 -c CellularIpa.c -o "$(@D)/CellularIpa.o"
 	$(DARWIN_AR) --format=darwin rcsD "$@" $(addprefix $(@D)/,$(UNITS)) \
-		"$(@D)/CellularBSD.o" "$(@D)/CellularInterface.o" "$(@D)/CellularIpa.o"
+		"$(@D)/CellularBSD.o" "$(@D)/CellularInterface.o" "$(@D)/CellularIpa.o" "$(@D)/CellularHost.o"
 
 # Use the provider's public kernel headers and generated IIG includes.
 iokit: $(OUT)/kernel/$(ARCH)/libSm8750CellularIOKit.a

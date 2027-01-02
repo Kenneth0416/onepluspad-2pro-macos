@@ -29,7 +29,7 @@ static void timers(struct cell_runtime *r)
 	for (unsigned i = 0; i < CELL_STATUS_COUNT; i++)
 		if (expired(&r->status[i], l->waiting[i], r->now, r->timeout))
 			cell_expire(l, i, l->waiting[i]);
-	for (unsigned i = 0; i < l->ports; i++) {
+	for (unsigned i = 0; i < CELL_STATUS_COUNT; i++) {
 		struct cell_action *a = cell_action_for(l->control, i);
 		if (a && expired(&r->request[a - l->control->active], a->tid, r->now, r->timeout))
 			cell_control_expire(l, i, a->tid);
@@ -182,9 +182,15 @@ void cell_runtime_close(struct cell_runtime *r, uint64_t generation)
 {
 	if (!current(r, generation))
 		return;
+	uint64_t last = r->data.generation;
+	if (last < r->edge.client.link.map.generation)
+		last = r->edge.client.link.map.generation;
+	if (last < r->edge.client.map_generation)
+		last = r->edge.client.map_generation;
 	cell_service_close(&r->service);
 	cell_uplink_close(&r->data);
 	cell_mpss_edge_close(&r->edge, generation);
 	__builtin_memset(r, 0, sizeof *r);
 	r->edge.generation = generation;
+	r->edge.client.map_generation = last;
 }
