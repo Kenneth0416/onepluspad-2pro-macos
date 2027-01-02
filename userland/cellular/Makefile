@@ -2,11 +2,11 @@
 CORE ?= ../..
 OUT ?= build
 QRTR := $(CORE)/drivers/soc/power/Sm8750Power
-SOURCES := Cellular.c CellularControl.c CellularWda.c CellularMux.c CellularUplink.c CellularWDS.c CellularGlink.c CellularMap.c $(QRTR)/QcomQrtr.c $(QRTR)/QcomGlink.c
+SOURCES := Cellular.c CellularControl.c CellularWda.c CellularMux.c CellularUplink.c CellularWDS.c CellularGlink.c CellularMpssEdge.c CellularMap.c $(QRTR)/QcomSmem.c $(QRTR)/QcomQrtr.c $(QRTR)/QcomGlink.c
 UNITS := $(notdir $(SOURCES:.c=.o))
 USER_SOURCES := $(SOURCES) CellularSms.c
 USER_UNITS := $(UNITS) CellularSms.o
-HEADERS := Cellular.h CellularControl.h CellularWda.h CellularMux.h CellularUplink.h CellularWDS.h CellularWDSInternal.h CellularGlink.h CellularMap.h $(QRTR)/QcomQrtr.h $(QRTR)/QcomGlink.h
+HEADERS := Cellular.h CellularControl.h CellularWda.h CellularMux.h CellularUplink.h CellularWDS.h CellularWDSInternal.h CellularGlink.h CellularMpssEdge.h CellularMap.h $(QRTR)/QcomSmem.h $(QRTR)/QcomQrtr.h $(QRTR)/QcomGlink.h
 FLAGS := -std=c11 -Wall -Wextra -Werror -I$(QRTR) -I.
 DARWIN_CC ?= clang
 DARWIN_CXX ?= clang++
@@ -98,6 +98,8 @@ test:
 	"$(OUT)/tests/sms"
 	$(CC) $(HOST_FLAGS) $(SOURCES) tests/glink.c -o "$(OUT)/tests/glink"
 	"$(OUT)/tests/glink"
+	$(CC) $(HOST_FLAGS) $(SOURCES) tests/edge.c -o "$(OUT)/tests/edge"
+	"$(OUT)/tests/edge"
 	$(CC) $(HOST_FLAGS) $(SOURCES) tests/wds.c -o "$(OUT)/tests/wds"
 	"$(OUT)/tests/wds"
 	$(CC) $(HOST_FLAGS) $(SOURCES) tests/wda.c -o "$(OUT)/tests/wda"
