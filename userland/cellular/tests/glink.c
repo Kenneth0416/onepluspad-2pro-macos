@@ -2,6 +2,7 @@
 /* Real GLINK FIFO consumer and QRTR endpoints, with in-memory test vectors. */
 #include "CellularGlink.h"
 #include "CellularControl.h"
+#include "CellularWda.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -70,6 +71,7 @@ static const uint8_t *outgoing(unsigned type)
 }
 
 static struct cell_control ctrl;
+static struct cell_wda wda;
 static unsigned events[CELL_UNCERTAIN + 1];
 
 static void event(void *context, enum cell_source source, enum cell_control_event result,
@@ -175,6 +177,17 @@ static void current_ip(QcomQrtr *peer)
 	assert(!qcom_qrtr_send_data(peer, SERVER, route.node, port, ip, sizeof ip));
 	assert(cell_wds_current(&client.link, 8) && client.link.settings.prefix == 24);
 
+	assert(!qcom_qrtr_add_service(peer, CELL_WDA_SERVICE, 0x107, SERVER + 6, NULL, NULL));
+	assert(wda.server == SERVER + 6 && wda.link == &client.link);
+	assert(!cell_wda_query(&wda, 8, (struct cell_wda_endpoint){ 4, 5 }));
+	assert(cell_mpss_drain(&client) == CELL_MPSS_BLOCKED && wda.query.length);
+	command(QCOM_GLINK_RX_DONE_W_REUSE, RCID, INTENT, NULL, 0);
+	const uint8_t *query = outgoing(QCOM_QRTR_DATA);
+	assert(query[12] == 74 && query[28] == SERVER + 6 && query[QCOM_QRTR_HEADER + 3] == 0x21);
+	const uint8_t denied[] = { 2, wda.transaction, wda.transaction >> 8, 0x21, 0, 7, 0,
+				   2, 4, 0, 1, 0, 1, 0 };
+	assert(!qcom_qrtr_send_data(peer, SERVER + 6, route.node, 74, denied, sizeof denied));
+	assert(wda.state == CELL_WDA_REFUSED && !wda.transaction);
 	assert(!cell_wds_request(&client.link, 9) && client.query[i].length);
 	up[sizeof up - 1] = 1;
 	assert(!qcom_qrtr_send_data(peer, SERVER, route.node, port, up, sizeof up));
@@ -230,6 +243,8 @@ int main(void)
 	assert(!cell_mpss_bind(&client, &edge, &route, storage, sizeof storage, 2));
 	assert(cell_mpss_bind(&other, &edge, &route, storage, sizeof storage, 2) < 0);
 	assert(cell_mpss_drain(&client) == CELL_MPSS_DOWN);
+	assert(cell_mpss_wda(&client, &wda, route.first_port, 1) < 0);
+	assert(!cell_mpss_wda(&client, &wda, 74, 0x107));
 	ctrl.notify = event;
 	ctrl.context = &client;
 	assert(!cell_mpss_control(&client, &ctrl));
@@ -301,7 +316,7 @@ int main(void)
 	edge.broken = 1;
 	assert(cell_mpss_drain(&client) == CELL_MPSS_ERROR && !client.link.router.send);
 	cell_mpss_end(&client);
-	assert(!client.channel && !edge.channel[0].client.receive);
+	assert(!client.channel && !edge.channel[0].client.receive && !wda.link && !wda.server);
 	puts("MPSS IPCRTR: fragment, intent pressure, expiry and channel lifecycle passed");
 	return 0;
 }

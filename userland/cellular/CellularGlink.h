@@ -24,6 +24,7 @@ struct cell_mpss {
 	struct cell_link link;
 	struct cell_mpss_route route;
 	struct cell_control *control;
+	struct cell_wda *wda;
 	QcomGlink *edge;
 	QcomGlinkChannel *channel;
 	struct cell_mpss_frame hello, resume[CELL_VOICE_PORTS], query[CELL_STATUS_COUNT];
@@ -41,6 +42,7 @@ enum cell_mpss_state { CELL_MPSS_ERROR = -1, CELL_MPSS_DOWN, CELL_MPSS_READY, CE
 int cell_mpss_bind(struct cell_mpss *client, QcomGlink *edge, const struct cell_mpss_route *route,
 		   uint8_t *storage, size_t bytes, uint32_t count);
 /* Optional, once after bind and before the first poll. Persists over reopen. */
+int cell_mpss_wda(struct cell_mpss *client, struct cell_wda *wda, uint32_t port, uint32_t instance);
 int cell_mpss_control(struct cell_mpss *client, struct cell_control *control);
 int cell_mpss_watch_voice(struct cell_mpss *client, uint32_t instance);
 /* Call after each owner qcom_glink_poll(), including writable events, and

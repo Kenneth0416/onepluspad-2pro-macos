@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "CellularGlink.h"
 #include "CellularControl.h"
+#include "CellularWda.h"
 
 /* Public QRTR v1 header words, as written by QcomQrtr.c emit(). */
 enum { VERSION, TYPE, FROM_NODE, FROM_PORT, CONFIRM, PAYLOAD, TO_NODE, TO_PORT };
@@ -29,6 +30,9 @@ static int enqueue(void *context, const uint8_t *frame, uint32_t n)
 
 	if (n < QCOM_QRTR_HEADER)
 		return -1;
+	int wda = cell_wda_enqueue(m->link.wda, frame, n);
+	if (wda)
+		return wda < 0 ? -1 : 0;
 	uint32_t type = word(frame, TYPE);
 	if (type == QCOM_QRTR_DATA && m->link.control) {
 		unsigned source = word(frame, FROM_PORT) - m->route.first_port;
@@ -104,8 +108,11 @@ static void state(void *context, QcomGlinkChannel *channel, int up)
 		m->link.map.generation = m->map_generation;
 		if (m->use_settings)
 			m->link.status.source[CELL_WDS_SETTINGS] = CELL_STALE;
-		if (m->watch_voice && cell_watch_voice(&m->link, m->voice_instance))
+		if ((m->watch_voice && cell_watch_voice(&m->link, m->voice_instance)) ||
+		    (m->wda && cell_wda_open(m->wda, &m->link, m->wda->port, m->wda->instance))) {
 			offline(m);
+			return;
+		}
 	}
 }
 
@@ -121,8 +128,11 @@ static void receive(void *context, QcomGlinkChannel *channel, const uint8_t *fra
 	if (word(frame, TYPE) == QCOM_QRTR_DATA) {
 		uint32_t i = word(frame, TO_PORT) - link->first_port;
 
-		if (i >= link->ports || !link->remote[i] || word(frame, TO_NODE) != m->route.node ||
-		    word(frame, FROM_NODE) != link->router.remote_node || word(frame, FROM_PORT) != link->remote[i])
+		uint32_t server = i < link->ports ? link->remote[i] : 0;
+		if (link->wda && word(frame, TO_PORT) == link->wda->port)
+			server = link->wda->server;
+		if (!server || word(frame, TO_NODE) != m->route.node ||
+		    word(frame, FROM_NODE) != link->router.remote_node || word(frame, FROM_PORT) != server)
 			return;
 	}
 	if (cell_receive(link, frame, n) < 0)
@@ -158,6 +168,17 @@ int cell_mpss_bind(struct cell_mpss *m, QcomGlink *edge, const struct cell_mpss_
 	m->route = *r;
 	m->edge = edge;
 	m->channel = channel;
+	return 0;
+}
+
+int cell_mpss_wda(struct cell_mpss *m, struct cell_wda *w, uint32_t port, uint32_t instance)
+{
+	if (!m || !m->channel || m->channel->up || !w || w->link || m->wda || !port ||
+	    port >= QCOM_QRTR_PORT_CTRL || port - m->route.first_port < CELL_VOICE_PORTS)
+		return -1;
+	w->port = port;
+	w->instance = instance;
+	m->wda = w;
 	return 0;
 }
 
@@ -254,6 +275,11 @@ enum cell_mpss_state cell_mpss_drain(struct cell_mpss *m)
 		}
 		cell_control_sent(a);
 	}
+	if (rc == CELL_MPSS_READY && m->link.wda) {
+		rc = cell_wda_drain(m->link.wda, m);
+		if (rc == CELL_MPSS_ERROR)
+			offline(m);
+	}
 	return rc;
 }
 
@@ -265,6 +291,7 @@ void cell_mpss_end(struct cell_mpss *m)
 		m->channel->context = NULL;
 		m->watch_voice = 0;
 		m->control = NULL;
+		m->wda = NULL;
 		m->use_settings = 0;
 		m->voice_instance = 0;
 		m->channel = NULL;

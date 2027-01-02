@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "Cellular.h"
 #include "CellularControl.h"
+#include "CellularWda.h"
 #include "CellularWDSInternal.h"
 
 /* libqmi 1cad4859 qmi-enums.h:106–138 and the service definitions
@@ -530,6 +531,11 @@ int cell_receive(struct cell_link *link, const uint8_t *frame, uint32_t length)
 		if ((q->hello_received && q->remote[j].node != q->remote_node) ||
 		    !q->remote[j].port || q->remote[j].port >= QCOM_QRTR_PORT_CTRL)
 			continue;
+		if (link->wda && q->remote[j].service == CELL_WDA_SERVICE &&
+		    q->remote[j].instance == link->wda->instance) {
+			q->remote[kept++] = q->remote[j];
+			continue;
+		}
 		for (unsigned i = 0; i < link->ports; i++) {
 			if (q->remote[j].service != messages[i].service || q->remote[j].instance != link->instances[i])
 				continue;
@@ -560,6 +566,7 @@ int cell_receive(struct cell_link *link, const uint8_t *frame, uint32_t length)
 		if (server && messages[i].request)
 			cell_refresh(link, i);
 	}
+	cell_wda_sync(link->wda);
 	if (!q->hello_received)
 		q->resume_owed = 0;
 	return q->resume_owed ? 1 : 0;
@@ -575,6 +582,7 @@ int cell_flush(struct cell_link *link)
 void cell_stop(struct cell_link *link)
 {
 	if (link) {
+		cell_wda_close(link->wda);
 		if (link->control)
 			for (unsigned i = 0; i < link->ports; i++)
 				if (link->remote[i])
