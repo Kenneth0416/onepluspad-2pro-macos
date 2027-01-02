@@ -75,6 +75,12 @@ void cell_map_unbind(struct cell_link *link, uint64_t generation)
 		link->status.source[CELL_WDS_SETTINGS] = CELL_STALE;
 		link->settings = (struct cell_ip_settings){ 0 };
 	}
+	if (link->sink) {
+		struct cell_map_sink *sink = link->sink;
+
+		link->sink = NULL;
+		sink->cancel(sink, generation);
+	}
 }
 
 int cell_map_active(const struct cell_link *link, uint64_t generation)

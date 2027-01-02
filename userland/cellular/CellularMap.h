@@ -11,6 +11,12 @@ extern "C" {
 
 struct cell_link;
 
+/* One optional sink per exclusive MAP endpoint. Called once after revocation
+ * on the serialized owner thread, including link loss. Never reenter. */
+struct cell_map_sink {
+	void (*cancel)(struct cell_map_sink *sink, uint64_t generation);
+};
+
 /* Provider choices, not modem control values. Zero means unconfirmed. */
 enum cell_map_format { CELL_MAP_PLAIN_V1 = 1 };
 enum cell_map_padding { CELL_MAP_NO_PAD = 1, CELL_MAP_ALIGN4 };

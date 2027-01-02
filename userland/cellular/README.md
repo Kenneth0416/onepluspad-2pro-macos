@@ -55,6 +55,10 @@
 3. UIM、NAS 或 WDS 刷新期间暂停。失去就绪状态、路由或链路，或收到 WDS 重配置时，旧绑定作废。提供方另行获知端点失效时调用 `cell_map_unbind`。在队列实际提交或交付前用原始代次复查 `cell_map_active`，失效后排空旧端点并重新确认。不可用新代次重标旧数据。
 4. 采用 IOKit 的提供方可用 [CellularMapIOKit.h](CellularMapIOKit.h) 直接传入已有、内核可访问、由 CPU 独占的 `IOBufferMemoryDescriptor` 范围。收包只传本次完成的字节数，所有视图用完前保留该描述符且不改写。发送只提交返回的字节数。端点生命周期和所有权同步由提供方负责。
 
+可选 [CellularBSD.h](CellularBSD.h) 通过 `make -C userland/cellular bsd ARCH=arm64e KERNEL_CPPFLAGS="$KERNEL_CPPFLAGS" OUT="$PWD/build"` 生成内核静态库。XNU ac9718fb 的 `bsd/net/kpi_interface.h` 和 `bsd/sys/kpi_mbuf.h` 自 macOS 10.15.4 标为弃用。只供已持有原始 IP 蜂窝 ifnet、协议分流和独占端点的控制器使用，不创建接口或配置网络。
+
+在同代 WDS 查询和 MAP 绑定后调用 `cell_bsd_bind`，核对控制器、接口类型、状态、地址、MTU 及无卸载条件。与链路串行，地址变化时在可阻塞线程调用 `cell_bsd_recheck`。接收完成时调用 `cell_bsd_input` 将整批交给 `ifnet_input`。输出回调通过 `cell_bsd_output` 移交完整 mbuf 列表，提供方非阻塞复制后才可返回成功。保留原代次直至硬件提交，按真实完成情况统计。接口撤销前调用 `cell_bsd_cancel`，MAP 失效时自动取消该代工作。
+
 ## 用户态普通文本短信
 
 [CellularSms.h](CellularSms.h) 只转换内存中的 3GPP TPDU，不含短信中心信封。文本为本机字节序、显式长度的 16 位 BMP 字符，不含终止符。输出传 NULL 且容量为零可先测长度。返回 0 时整组拒绝，不写输出。

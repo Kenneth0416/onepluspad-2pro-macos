@@ -165,8 +165,18 @@ static void settings_reply(unsigned id, const uint8_t *data, uint32_t bytes)
 	send_qmi(CELL_WDS, SERVER + CELL_WDS, id, QCOM_QMI_RESPONSE, 0x2d, data, bytes);
 }
 
+static uint64_t revoked;
+
+static void cancel(struct cell_map_sink *sink, uint64_t generation)
+{
+	assert(sink->cancel == cancel && !link.sink && !cell_map_active(&link, generation));
+	assert(!link.settings.mtu && !link.status.data_families && !revoked);
+	revoked = generation;
+}
+
 static void ip_settings(void)
 {
+	struct cell_map_sink sink = { cancel };
 	const struct cell_network ipv4 = { 1, 1, 0 };
 	struct cell_map_route r = route;
 	const struct cell_ip_settings *ip;
@@ -196,7 +206,10 @@ static void ip_settings(void)
 	assert(cell_wds_request(&link, 2) < 0);
 	assert(cell_data_state(&link.status, &ipv4) == CELL_CONFIGURED);
 	assert(cell_data_state(&link.status, &network) == CELL_NO_IP);
+	link.sink = &sink;
 	indicate(CELL_WDS, changes, sizeof changes);
+	assert(revoked == 1 && !link.sink);
+	revoked = 0;
 	assert(!cell_wds_current(&link, 1) && !link.settings.dns_mask && !link.settings.address[0]);
 	assert(!cell_map_active(&link, 1) && cell_wds_request(&link, 2) < 0);
 	indicate(CELL_WDS, up, sizeof up);
@@ -218,10 +231,20 @@ static void ip_settings(void)
 	r.generation = 3;
 	assert(!cell_map_bind(&link, &r) && cell_map_active(&link, 3));
 	assert(cell_data_state(&link.status, &network) == CELL_CONFIGURED);
+	link.sink = &sink;
 	cell_map_unbind(&link, 2);
-	assert(cell_wds_current(&link, 3));
+	assert(!revoked && link.sink == &sink && cell_wds_current(&link, 3));
 	cell_map_unbind(&link, 3);
-	assert(!cell_wds_current(&link, 3) && !link.settings.address[0]);
+	cell_map_unbind(&link, 3);
+	assert(revoked == 3 && !cell_wds_current(&link, 3) && !link.settings.address[0]);
+	revoked = 0;
+	assert(!cell_wds_request(&link, 4));
+	settings_reply(tid[i], ip4, sizeof ip4);
+	r.generation = 4;
+	assert(!cell_map_bind(&link, &r));
+	link.sink = &sink;
+	cell_stop(&link);
+	assert(revoked == 4 && !link.sink && !link.router.send);
 }
 
 static void settings_errors(void)

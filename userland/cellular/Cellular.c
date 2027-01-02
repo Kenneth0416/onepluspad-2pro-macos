@@ -544,8 +544,10 @@ int cell_flush(struct cell_link *link)
 
 void cell_stop(struct cell_link *link)
 {
-	if (link)
+	if (link) {
+		cell_map_unbind(link, link->map.generation);
 		*link = (struct cell_link){ 0 };
+	}
 }
 
 enum cell_data cell_bearer_state(const struct cell_status *s)

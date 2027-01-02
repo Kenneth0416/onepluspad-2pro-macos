@@ -106,6 +106,7 @@ struct cell_link {
 	uint8_t ports;
 	struct cell_map_route map;
 	struct cell_ip_settings settings;
+	struct cell_map_sink *sink;
 };
 
 int cell_start(struct cell_link *link, QcomQrtrSend queue, void *context,

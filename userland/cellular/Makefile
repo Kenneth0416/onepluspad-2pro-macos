@@ -17,7 +17,7 @@ SDKROOT ?= $(shell xcrun --sdk macosx --show-sdk-path)
 NAME := libSm8750Cellular.dylib
 HOST_FLAGS := $(FLAGS) -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all
 
-.PHONY: macos cross kernel iokit test
+.PHONY: macos cross kernel iokit bsd test
 
 # Production build includes the native SystemConfiguration adapter.
 macos:
@@ -50,6 +50,15 @@ $(OUT)/kernel/%/libSm8750CellularMPSS.a: $(SOURCES) $(HEADERS)
 			-Wframe-larger-than=2048 -c "$$source" -o "$(@D)/$$name.o"; \
 	done
 	$(DARWIN_AR) --format=darwin rcsD "$@" $(addprefix $(@D)/,$(UNITS))
+
+# Optional raw-IP provider. XNU marks the network extension KPIs deprecated.
+bsd: $(OUT)/kernel/$(ARCH)/libSm8750CellularBSD.a
+
+$(OUT)/kernel/%/libSm8750CellularBSD.a: $(OUT)/kernel/%/libSm8750CellularMPSS.a CellularBSD.c CellularBSD.h
+	$(DARWIN_CC) -target $*-apple-macos26.0 -ffreestanding -DKERNEL -O2 $(FLAGS) \
+		-fblocks -Wframe-larger-than=2048 -Wno-deprecated-declarations $(KERNEL_CPPFLAGS) \
+		-c CellularBSD.c -o "$(@D)/CellularBSD.o"
+	$(DARWIN_AR) --format=darwin rcsD "$@" $(addprefix $(@D)/,$(UNITS)) "$(@D)/CellularBSD.o"
 
 # Use the provider's public kernel headers and generated IIG includes.
 iokit: $(OUT)/kernel/$(ARCH)/libSm8750CellularIOKit.a
