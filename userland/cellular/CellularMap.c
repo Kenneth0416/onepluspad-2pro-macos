@@ -2,9 +2,11 @@
 #include "Cellular.h"
 #include "CellularWda.h"
 
-/* Linux v6.18 rmnet.rst:30-54,183-194, include/linux/if_rmnet.h:10-23.
- * A plain header has just a 6-bit pad count, MUX and BE16 padded length. */
-enum { MAP_HEADER = 4, MAP_PAD_MASK = 0x3f };
+/* Linux v6.18 include/linux/if_rmnet.h:10-23,52-73 and rmnet_map_data.c:
+ * 243-253,303-314,356-383. OnePlusOSS SM8750 (sun) datarmnet/core/
+ * rmnet_map.h:49-53,73-92. MAP length excludes both headers, includes pad.
+ * Only type 2 without a following extension is supported. */
+enum { MAP_PAD_MASK = 0x3f, MAP_NEXT = 0x40, V5_CSUM = 2 << 1, V5_VALID = 0x80 };
 
 static uint16_t be16(const uint8_t *p)
 {
@@ -16,12 +18,12 @@ static size_t padded(const struct cell_map_limit *limit, size_t length)
 	return limit->padding == CELL_MAP_ALIGN4 ? (length + 3) & ~(size_t)3 : length;
 }
 
-static int valid_limit(const struct cell_map_limit *limit, size_t mtu)
+static int valid_limit(const struct cell_map_limit *limit, size_t mtu, size_t header)
 {
 	size_t payload = padded(limit, mtu);
 
 	return (limit->padding == CELL_MAP_NO_PAD || limit->padding == CELL_MAP_ALIGN4) &&
-	       limit->packets && payload <= UINT16_MAX && limit->bytes >= MAP_HEADER + payload;
+	       limit->packets && payload <= UINT16_MAX && limit->bytes >= header + payload;
 }
 
 static int matches(const struct cell_link *link, const struct cell_map_route *r)
@@ -36,7 +38,7 @@ static int matches(const struct cell_link *link, const struct cell_map_route *r)
 	       cell_bearer_state(&link->status) == CELL_BEARER_READY;
 }
 
-int cell_map_bind(struct cell_link *link, const struct cell_map_route *r)
+static int bind_map(struct cell_link *link, const struct cell_map_route *r)
 {
 	if (!link || !r || link->map.exclusive || !cell_mux_map_allowed(link, r))
 		return -1;
@@ -54,16 +56,52 @@ int cell_map_bind(struct cell_link *link, const struct cell_map_route *r)
 	} else if (r->generation <= link->map.generation) {
 		return -1;
 	}
-	/* libqmi qmi-device.h:862-887. */
-	if (r->exclusive != 1 || r->format != CELL_MAP_PLAIN_V1 || !r->mux_id || r->mux_id > 254 ||
+	/* Linux v6.18 ipa_endpoint.c:842-854 expects unpadded TX for IPA.
+	 * A provider may still request receive-side alignment. */
+	size_t header = cell_map_header_size(r->format);
+	if (!header || (r->format == CELL_MAP_CSUM_V5 && r->tx.padding != CELL_MAP_NO_PAD) ||
+	    r->exclusive != 1 || !r->mux_id || r->mux_id > 254 ||
 	    !r->families || (r->families & ~(CELL_MAP_IPV4 | CELL_MAP_IPV6)) ||
 	    !cell_map_valid_mtu(r->families, r->mtu) ||
-	    !valid_limit(&r->rx, r->mtu) || !valid_limit(&r->tx, r->mtu) || !matches(link, r))
+	    !valid_limit(&r->rx, r->mtu, header) || !valid_limit(&r->tx, r->mtu, header) ||
+	    !matches(link, r))
 		return -1;
 	link->map = *r;
 	link->status.data_families = r->families;
 	if (link->mux.phase == CELL_MUX_READY)
 		link->wda->bound = 1;
+	return 0;
+}
+
+/* Keep v5 behind the endpoint-specific WDA path even for an already
+ * established bearer without a locally negotiated WDS MUX binding. */
+int cell_map_bind(struct cell_link *link, const struct cell_map_route *r)
+{
+	return r && r->format == CELL_MAP_PLAIN_V1 ? bind_map(link, r) : -1;
+}
+
+int cell_wda_bind_map(struct cell_wda *w, struct cell_wda_endpoint ep, const struct cell_map_route *r)
+{
+	cell_wda_sync(w);
+	if (!r || !cell_wda_matches_format(w, r->format) || !w->link || w->link->wda != w ||
+	    !w->server || w->bound || ep.type != w->endpoint.type ||
+	    ep.interface_number != w->endpoint.interface_number ||
+	    r->generation != w->generation || !cell_wds_current(w->link, w->generation) ||
+	    r->rx.bytes < w->rx_bytes || r->rx.packets < w->rx_packets)
+		return -1;
+	struct cell_map_route route = *r;
+
+	/* RX must accommodate the entire negotiated aggregate. TX can use a
+	 * smaller provider-owned window. Padding and MUX are not inferred. */
+	route.rx.bytes = w->rx_bytes;
+	route.rx.packets = w->rx_packets;
+	if (route.tx.bytes > w->tx_bytes)
+		route.tx.bytes = w->tx_bytes;
+	if (route.tx.packets > w->tx_packets)
+		route.tx.packets = w->tx_packets;
+	if (bind_map(w->link, &route))
+		return -1;
+	w->bound = 1;
 	return 0;
 }
 
@@ -88,7 +126,16 @@ void cell_map_unbind(struct cell_link *link, uint64_t generation)
 
 int cell_map_active(const struct cell_link *link, uint64_t generation)
 {
-	return link && link->map.exclusive && link->map.generation == generation && matches(link, &link->map);
+	if (!link || !link->map.exclusive || link->map.generation != generation || !matches(link, &link->map))
+		return 0;
+	if (link->map.format == CELL_MAP_PLAIN_V1)
+		return 1;
+	const struct cell_wda *w = link->wda;
+
+	return link->map.format == CELL_MAP_CSUM_V5 && cell_wda_matches_format(w, link->map.format) &&
+	       w->bound && w->link == link && w->generation == generation && w->server &&
+	       w->node == link->router.remote_node && cell_wds_current(link, generation) &&
+	       cell_mux_map_allowed(link, &link->map);
 }
 
 /* RFC 791 §3.1 and RFC 8200 §3. Leave transport and checksum handling to IP. */
@@ -121,6 +168,7 @@ size_t cell_map_encode(const struct cell_link *link, uint64_t generation,
 	    count > SIZE_MAX / sizeof *packets)
 		return 0;
 	const struct cell_map_route *r = &link->map;
+	size_t header = cell_map_header_size(r->format);
 	size_t room = capacity < r->tx.bytes ? capacity : r->tx.bytes;
 	size_t bytes = 0;
 
@@ -132,7 +180,7 @@ size_t cell_map_encode(const struct cell_link *link, uint64_t generation,
 
 		if (!valid_ip(r, p->data, p->length) || overlap(output, room, p->data, p->length))
 			return 0;
-		size_t frame = MAP_HEADER + padded(&r->tx, p->length);
+		size_t frame = header + padded(&r->tx, p->length);
 
 		if (frame > room - bytes)
 			return 0;
@@ -146,45 +194,82 @@ size_t cell_map_encode(const struct cell_link *link, uint64_t generation,
 		output[1] = (uint8_t)r->mux_id;
 		output[2] = (uint8_t)(payload >> 8);
 		output[3] = (uint8_t)payload;
-		__builtin_memcpy(output + MAP_HEADER, p->data, p->length);
-		__builtin_memset(output + MAP_HEADER + p->length, 0, payload - p->length);
-		output += MAP_HEADER + payload;
+		if (r->format == CELL_MAP_CSUM_V5) {
+			output[0] |= MAP_NEXT;
+			output[4] = V5_CSUM;
+			output[5] = output[6] = output[7] = 0; /* no checksum request */
+		}
+		__builtin_memcpy(output + header, p->data, p->length);
+		__builtin_memset(output + header + p->length, 0, payload - p->length);
+		output += header + payload;
 	}
 	return bytes;
+}
+
+static size_t validate(const struct cell_link *link, uint64_t generation,
+		       const uint8_t *input, size_t bytes, int tx)
+{
+	if (!cell_map_active(link, generation) || !input || !bytes)
+		return 0;
+	const struct cell_map_route *r = &link->map;
+	const struct cell_map_limit *limit = tx ? &r->tx : &r->rx;
+
+	if (bytes > limit->bytes)
+		return 0;
+	size_t header = cell_map_header_size(r->format);
+	unsigned next = r->format == CELL_MAP_CSUM_V5 ? MAP_NEXT : 0;
+	unsigned allowed = tx ? 0 : V5_VALID;
+	size_t count = 0;
+
+	for (size_t offset = 0; offset < bytes; count++) {
+		const uint8_t *p = input + offset;
+
+		if (count >= limit->packets || bytes - offset < header ||
+		    (p[0] & ~MAP_PAD_MASK) != next || p[1] != r->mux_id)
+			return 0;
+		/* Ignore RX validity, never request TX offload. Reject coalescing,
+		 * segmentation, chained headers, priority and reserved fields. */
+		if (next && (p[4] != V5_CSUM || (p[5] & ~allowed) || p[6] || p[7]))
+			return 0;
+		size_t payload = be16(p + 2), pad = p[0] & MAP_PAD_MASK;
+
+		if (payload > bytes - offset - header || payload <= pad ||
+		    padded(limit, payload - pad) != payload ||
+		    !valid_ip(r, p + header, payload - pad))
+			return 0;
+		/* Only submit padding initialized by the TX encoder. */
+		for (size_t i = 0; tx && i < pad; i++)
+			if (p[header + payload - pad + i])
+				return 0;
+		offset += header + payload;
+	}
+	return count;
+}
+
+int cell_map_validate_tx(const struct cell_link *link, uint64_t generation,
+			 const uint8_t *input, size_t bytes)
+{
+	return validate(link, generation, input, bytes, 1) != 0;
 }
 
 size_t cell_map_decode(const struct cell_link *link, uint64_t generation,
 		       const uint8_t *input, size_t bytes,
 		       struct cell_ip_packet *packets, size_t slots)
 {
-	if (!cell_map_active(link, generation) || !input || !packets || !bytes ||
-	    bytes > link->map.rx.bytes)
+	if (!packets || !slots)
 		return 0;
-	const struct cell_map_route *r = &link->map;
-	size_t count = 0;
+	size_t count = validate(link, generation, input, bytes, 0);
 
-	for (size_t offset = 0; offset < bytes; count++) {
-		const uint8_t *p = input + offset;
-
-		if (count >= slots || count >= r->rx.packets || bytes - offset < MAP_HEADER ||
-		    (p[0] & ~MAP_PAD_MASK) || p[1] != r->mux_id)
-			return 0;
-		size_t payload = be16(p + 2);
-
-		if (payload > bytes - offset - MAP_HEADER || payload <= p[0] ||
-		    padded(&r->rx, payload - p[0]) != payload ||
-		    !valid_ip(r, p + MAP_HEADER, payload - p[0]))
-			return 0;
-		offset += MAP_HEADER + payload;
-	}
 	/* Borrow only fully validated views, never the header or padding. */
-	if (count > SIZE_MAX / sizeof *packets || overlap(input, bytes, packets, count * sizeof *packets))
+	if (!count || count > slots || count > SIZE_MAX / sizeof *packets ||
+	    overlap(input, bytes, packets, count * sizeof *packets))
 		return 0;
+	size_t header = cell_map_header_size(link->map.format);
 	for (size_t i = 0; i < count; i++) {
 		size_t payload = be16(input + 2);
 
-		packets[i] = (struct cell_ip_packet){ input + MAP_HEADER, payload - input[0] };
-		input += MAP_HEADER + payload;
+		packets[i] = (struct cell_ip_packet){ input + header, payload - (input[0] & MAP_PAD_MASK) };
+		input += header + payload;
 	}
 	return count;
 }

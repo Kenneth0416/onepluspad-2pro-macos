@@ -169,15 +169,18 @@ int cell_mux_map_allowed(const struct cell_link *link, const struct cell_map_rou
 	if (!link || !route)
 		return 0;
 	const struct cell_mux *m = &link->mux;
-	if (m->phase == CELL_MUX_OFF)
-		return 1;
 	const struct cell_wda *w = link->wda;
+	if (m->phase == CELL_MUX_OFF) {
+		if (!w || w->generation != route->generation)
+			return route->format == CELL_MAP_PLAIN_V1;
+		return cell_wda_matches_format(w, route->format);
+	}
 	const struct cell_ip_settings *ip = cell_wds_current(link, route->generation);
 
 	return m->phase == CELL_MUX_READY && link->session.phase == CELL_WDS_OWNED &&
 	       same(link, link->session.provider) && link->session.generation == route->generation &&
 	       route->generation >= m->generation && ip && ip->family == m->target.family &&
-	       route->mux_id == m->target.mux_id && w && w->link == link && w->state == CELL_WDA_PLAIN &&
+	       route->mux_id == m->target.mux_id && cell_wda_matches_format(w, route->format) && w->link == link &&
 	       w->generation == route->generation && w->node == m->node && w->server &&
 	       w->endpoint.type == m->target.endpoint_type && w->endpoint.interface_number == m->target.interface_number &&
 	       route->rx.bytes == w->rx_bytes && route->rx.packets == w->rx_packets &&

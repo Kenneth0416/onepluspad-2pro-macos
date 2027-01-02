@@ -43,9 +43,13 @@ int cell_uplink_open(struct cell_uplink *u, struct cell_link *l, const struct ce
 {
 	if (!u || u->link || !l || !c || !c->timeout || !c->provider || !c->provider->owner ||
 	    !c->provider->approve || !c->configure || !c->revoke || !c->rx.bytes || !c->rx.packets ||
-	    !c->tx.bytes || !c->tx.packets || l->map.exclusive || l->session.provider || l->mux.provider)
+	    !c->tx.bytes || !c->tx.packets || l->map.exclusive || l->session.provider || l->mux.provider ||
+	    (c->format && !cell_map_header_size(c->format)) ||
+	    (c->format == CELL_MAP_CSUM_V5 && c->tx.padding != CELL_MAP_NO_PAD))
 		return -1;
 	*u = (struct cell_uplink){ .link = l, .config = *c };
+	if (!u->config.format)
+		u->config.format = CELL_MAP_PLAIN_V1;
 	return 0;
 }
 
@@ -104,7 +108,7 @@ static enum cell_uplink_phase configure(struct cell_uplink *u)
 		.generation = u->generation, .local_node = l->router.local_node,
 		.client_port = l->first_port + CELL_WDS, .peer_node = l->router.remote_node,
 		.server_port = l->remote[CELL_WDS], .wds_instance = l->instances[CELL_WDS],
-		.mux_id = t->mux_id, .exclusive = 1, .format = CELL_MAP_PLAIN_V1,
+		.mux_id = t->mux_id, .exclusive = 1, .format = u->config.format,
 		.rx = u->config.rx, .tx = u->config.tx
 	};
 	struct cell_wda_endpoint ep = { t->endpoint_type, t->interface_number };
@@ -215,7 +219,7 @@ enum cell_uplink_phase cell_uplink_step(struct cell_uplink *u, uint64_t now)
 			return fail(u);
 		if (l->wda->state == CELL_WDA_PENDING)
 			break;
-		return l->wda->state == CELL_WDA_PLAIN ? configure(u) : fail(u);
+		return cell_wda_matches_format(l->wda, u->config.format) ? configure(u) : fail(u);
 	case CELL_LINK_CONFIGURING:
 	case CELL_LINK_CONFIGURED:
 		if (l->session.reconfigured)

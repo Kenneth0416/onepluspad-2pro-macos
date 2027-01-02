@@ -25,6 +25,9 @@ struct cell_uplink_config {
 	 * cell_uplink_configured after the matching address and MTU are live. */
 	int (*configure)(void *owner, const struct cell_ip_settings *ip);
 	void (*revoke)(void *owner, uint64_t generation);
+	/* Zero preserves plain v1. A v5 provider must select the checksum-only
+	 * path explicitly. Neither selection can override the WDA response. */
+	enum cell_map_format format;
 };
 
 struct cell_uplink {

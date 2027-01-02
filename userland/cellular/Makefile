@@ -115,6 +115,8 @@ test:
 	"$(OUT)/tests/wds"
 	$(CC) $(HOST_FLAGS) $(SOURCES) tests/wda.c -o "$(OUT)/tests/wda"
 	"$(OUT)/tests/wda"
+	$(CC) $(HOST_FLAGS) $(SOURCES) tests/map5.c -o "$(OUT)/tests/map5"
+	"$(OUT)/tests/map5"
 	$(CC) $(HOST_FLAGS) $(SOURCES) tests/mux.c -o "$(OUT)/tests/mux"
 	"$(OUT)/tests/mux"
 	$(CC) $(HOST_FLAGS) $(SOURCES) tests/uplink.c -o "$(OUT)/tests/uplink"

@@ -10,7 +10,8 @@ extern "C" {
 enum { CELL_WDA_SERVICE = 0x1a };
 enum cell_wda_state {
 	CELL_WDA_IDLE, CELL_WDA_PENDING, CELL_WDA_PLAIN, CELL_WDA_UNSUPPORTED, CELL_WDA_REFUSED,
-	CELL_WDA_MALFORMED, CELL_WDA_EXPIRED, CELL_WDA_STALE, CELL_WDA_QUEUE_FULL
+	CELL_WDA_MALFORMED, CELL_WDA_EXPIRED, CELL_WDA_STALE, CELL_WDA_QUEUE_FULL,
+	CELL_WDA_CSUM_V5
 };
 
 /* Both values come from the actual provider. No guessed IPA number. */
@@ -26,6 +27,12 @@ struct cell_wda {
 	uint8_t bound;
 	struct cell_mpss_frame query, resume;
 };
+
+static inline int cell_wda_matches_format(const struct cell_wda *w, enum cell_map_format format)
+{
+	return w && ((w->state == CELL_WDA_PLAIN && format == CELL_MAP_PLAIN_V1) ||
+	             (w->state == CELL_WDA_CSUM_V5 && format == CELL_MAP_CSUM_V5));
+}
 
 /* Serialized, stationary, zero-initialized storage. Dedicated QRTR client.
  * Close before recycling the link. Opening never sends a format request. */

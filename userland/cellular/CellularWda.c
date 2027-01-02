@@ -21,8 +21,8 @@ static void request(const struct cell_wda *w, uint8_t *out)
 	__builtin_memcpy(out, qmi, sizeof qmi);
 }
 
-/* qmi-enums-wda.h:51-54,75-84. QMAP v2-v5 are distinct wire formats.
- * Linux v6.18 rmnet.rst:30-54 only covers our plain four-byte MAP header. */
+/* libqmi 1cad4859 qmi-enums-wda.h:51-54,75-84. Uplink and downlink
+ * must independently report raw-IP MAP (5) or MAPv5 (9), never a mix. */
 static enum cell_wda_state parse(struct cell_wda *w, const QcomQmiMessage *m)
 {
 	uint32_t value[0x1c] = { 0 }, seen = 0;
@@ -52,11 +52,12 @@ static enum cell_wda_state parse(struct cell_wda *w, const QcomQmiMessage *m)
 	/* Require explicit QoS, padding and flow-control answers. A missing
 	 * upper bound never implies an unlimited or single-packet transfer. */
 	if (!(seen & (1u << 0x10)) || value[0x10] || value[0x11] != 2 ||
-	    value[0x12] != 5 || value[0x13] != 5 || value[0x14] ||
+	    (value[0x12] != 5 && value[0x12] != 9) || value[0x13] != value[0x12] || value[0x14] ||
 	    !value[0x15] || !value[0x16] || !value[0x17] || !value[0x18] ||
 	    !(seen & (1u << 0x1a)) || value[0x1a] || !(seen & (1u << 0x1b)) || value[0x1b])
 		return CELL_WDA_UNSUPPORTED;
-	uint32_t minimum = w->link->settings.mtu + 4u;
+	enum cell_map_format format = value[0x12] == 9 ? CELL_MAP_CSUM_V5 : CELL_MAP_PLAIN_V1;
+	uint32_t minimum = w->link->settings.mtu + cell_map_header_size(format);
 
 	if (value[0x16] < minimum || value[0x18] < minimum)
 		return CELL_WDA_UNSUPPORTED;
@@ -64,7 +65,7 @@ static enum cell_wda_state parse(struct cell_wda *w, const QcomQmiMessage *m)
 	w->rx_bytes = value[0x16];
 	w->tx_packets = value[0x17];
 	w->tx_bytes = value[0x18];
-	return CELL_WDA_PLAIN;
+	return format == CELL_MAP_CSUM_V5 ? CELL_WDA_CSUM_V5 : CELL_WDA_PLAIN;
 }
 
 static void reset(struct cell_wda *w, enum cell_wda_state state)
@@ -190,30 +191,6 @@ void cell_wda_timeout(struct cell_wda *w, uint16_t transaction)
 {
 	if (w && transaction && transaction == w->transaction)
 		reset(w, CELL_WDA_EXPIRED);
-}
-
-int cell_wda_bind_map(struct cell_wda *w, struct cell_wda_endpoint ep, const struct cell_map_route *r)
-{
-	cell_wda_sync(w);
-	if (!w || !r || w->state != CELL_WDA_PLAIN || w->bound || ep.type != w->endpoint.type ||
-	    ep.interface_number != w->endpoint.interface_number || r->generation != w->generation ||
-	    !cell_wds_current(w->link, w->generation) || r->rx.bytes < w->rx_bytes ||
-	    r->rx.packets < w->rx_packets || r->format != CELL_MAP_PLAIN_V1)
-		return -1;
-	struct cell_map_route route = *r;
-
-	/* RX must accommodate the entire negotiated aggregate. TX can use a
-	 * smaller provider-owned window. Padding and MUX are not inferred. */
-	route.rx.bytes = w->rx_bytes;
-	route.rx.packets = w->rx_packets;
-	if (route.tx.bytes > w->tx_bytes)
-		route.tx.bytes = w->tx_bytes;
-	if (route.tx.packets > w->tx_packets)
-		route.tx.packets = w->tx_packets;
-	if (cell_map_bind(w->link, &route))
-		return -1;
-	w->bound = 1;
-	return 0;
 }
 
 int cell_wda_enqueue(struct cell_wda *w, const uint8_t *frame, uint32_t length)

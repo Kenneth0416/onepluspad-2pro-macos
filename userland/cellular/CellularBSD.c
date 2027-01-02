@@ -81,7 +81,10 @@ errno_t cell_bsd_bind(struct cell_bsd_port *port, struct cell_link *link, uint64
 	    link->map.families != (uint32_t)ip->family || !usable(p, ip))
 		return ENETDOWN;
 	/* Room for at least one MTU, its encoded copy, MAP header and pad. */
-	if (p->bytes < 2u * ip->mtu + 7u)
+	uint32_t overhead = cell_map_header_size(link->map.format);
+	if (link->map.format == CELL_MAP_PLAIN_V1)
+		overhead += 3;
+	if (p->bytes < 2u * ip->mtu + overhead)
 		return EMSGSIZE;
 	errno_t error = ifnet_reference(p->interface);
 
@@ -228,6 +231,8 @@ static errno_t fill(mbuf_t packet, const struct cell_ip_packet *ip, ifnet_t ifp)
 
 	if (error)
 		return error;
+	/* A MAPv5 valid bit is not an XNU checksum assertion. Leave the
+	 * fresh mbuf's checksum flags clear so the stack verifies the IP data. */
 	mbuf_pkthdr_setlen(packet, ip->length);
 	return mbuf_pkthdr_setrcvif(packet, ifp);
 }
