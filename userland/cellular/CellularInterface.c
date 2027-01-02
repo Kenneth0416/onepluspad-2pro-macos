@@ -96,20 +96,29 @@ static void cancel(void *context, uint64_t generation)
 {
 	struct cell_interface *nic = context;
 	__atomic_store_n(&nic->active, 0, __ATOMIC_RELEASE);
+	cell_ipa_stop(&nic->ipa, generation);
 	nic->ops.cancel(nic->ops.context, generation);
 }
 
 static errno_t submit(void *context, uint64_t generation, const uint8_t *bytes, size_t length)
 {
 	struct cell_interface *nic = context;
-	return nic->ops.submit(nic->ops.context, generation, bytes, length);
+	if (nic->ipa.running) {
+		switch (cell_ipa_submit(&nic->ipa, generation, bytes, length)) {
+		case CELL_IPA_OK: return 0;
+		case CELL_IPA_FULL: return ENOBUFS;
+		case CELL_IPA_DROPPED: return EINVAL;
+		default: return ENETDOWN;
+		}
+	}
+	return nic->ops.submit ? nic->ops.submit(nic->ops.context, generation, bytes, length) : ENETDOWN;
 }
 
 errno_t cell_interface_attach(struct cell_interface *nic, struct cell_link *link, uint64_t generation,
 			      uint32_t unit, const struct cell_interface_ops *ops)
 {
 	const struct cell_ip_settings *ip = cell_wds_current(link, generation);
-	if (!nic || nic->link || !ops || !ops->context || !ops->queue_output || !ops->submit ||
+	if (!nic || nic->link || !ops || !ops->context || !ops->queue_output ||
 	    !ops->cancel || !ops->detached || !ip || !cell_map_active(link, generation) || link->sink ||
 	    link->map.families != (uint32_t)ip->family || link->map.mtu != ip->mtu)
 		return EINVAL;
@@ -146,12 +155,45 @@ errno_t cell_interface_attach(struct cell_interface *nic, struct cell_link *link
 errno_t cell_interface_activate(struct cell_interface *nic, struct cell_ip_packet *views, size_t slots,
 				uint8_t *storage, size_t bytes)
 {
-	if (!nic || !nic->ifp || __atomic_load_n(&nic->detached, __ATOMIC_ACQUIRE))
+	if (!nic || !nic->ifp || (!nic->ipa.running && !nic->ops.submit) ||
+	    __atomic_load_n(&nic->detached, __ATOMIC_ACQUIRE))
 		return ENETDOWN;
 	struct cell_bsd_provider provider = { nic->ifp, nic, views, slots, storage, bytes, submit, cancel };
 	errno_t rc = cell_bsd_bind(&nic->port, nic->link, nic->generation, &provider);
 	if (!rc)
 		__atomic_store_n(&nic->active, 1, __ATOMIC_RELEASE);
+	return rc;
+}
+
+static int receive_map(void *context, uint64_t generation, const uint8_t *map, size_t length)
+{
+	struct cell_interface *nic = context;
+	return cell_bsd_input(&nic->port, generation, map, length);
+}
+
+errno_t cell_interface_activate_ipa(struct cell_interface *nic, struct cell_ip_packet *views, size_t slots,
+				    uint8_t *storage, size_t bytes, const struct cell_ipa_provider *hw)
+{
+	if (!nic || !nic->ifp || !hw || nic->ops.submit || nic->port.link ||
+	    nic->generation != hw->generation || !cell_map_active(nic->link, nic->generation) ||
+	    slots < nic->link->map.rx.packets || !storage || !views)
+		return EINVAL;
+	if (cell_ipa_bind(&nic->ipa, nic->link, hw, nic, receive_map))
+		return ENETDOWN;
+	errno_t error = cell_interface_activate(nic, views, slots, storage, bytes);
+	if (error)
+		cell_ipa_stop(&nic->ipa, nic->generation);
+	return error;
+}
+
+enum cell_ipa_result cell_interface_event(struct cell_interface *nic, uint64_t generation,
+					   const uint8_t event[CELL_GSI_ELEMENT])
+{
+	if (!nic || nic->generation != generation)
+		return CELL_IPA_OBSOLETE;
+	enum cell_ipa_result rc = cell_ipa_complete(&nic->ipa, generation, event);
+	if (rc == CELL_IPA_ERROR)
+		cell_bsd_cancel(&nic->port, generation);
 	return rc;
 }
 

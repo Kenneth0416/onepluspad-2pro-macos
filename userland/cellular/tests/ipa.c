@@ -1,0 +1,96 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+#include "CellularIpa.h"
+#include <assert.h>
+#include <string.h>
+
+/* In-memory coherent ring fixtures. Address values are opaque test labels. */
+_Alignas(64) static uint8_t tx[64], rx[64];
+static uint8_t out[4][4096], in[4][9216];
+static struct cell_ipa ipa;
+static struct cell_link *client;
+static uint64_t epoch;
+static unsigned received, stopped, tx_wp, rx_wp;
+
+static int leased(void *owner, uint64_t generation)
+{
+	return owner == client && generation == epoch;
+}
+
+static int publish(void *owner, uint64_t generation, uint8_t channel, uint32_t wp)
+{
+	assert(leased(owner, generation));
+	assert((channel == 3 || channel == 4) && !(wp & 15));
+	if (channel == 3)
+		tx_wp = wp;
+	else
+		rx_wp = wp;
+	return 0;
+}
+
+static void stop(void *owner, uint64_t generation)
+{
+	assert(owner == client && generation == epoch);
+	stopped++;
+}
+
+static int consume(void *owner, uint64_t generation, const uint8_t *data, size_t n)
+{
+	struct cell_ip_packet packet[4];
+	assert(leased(owner, generation));
+	assert(cell_map_decode(client, epoch, data, n, packet, 4) == 2);
+	assert(packet[0].length == 20 && packet[1].length == 20);
+	received++;
+	return 0;
+}
+
+void exercise_ipa(struct cell_link *link, uint64_t generation)
+{
+	struct cell_ipa_provider hw = {
+		.owner = link, .generation = generation, .endpoint = { 4, 5 }, .mux_id = 9,
+		.tx = { tx, out[0], 0x1000, 0x10000, sizeof tx, sizeof out, sizeof out[0], 3 },
+		.rx = { rx, in[0], 0x2000, 0x20000, sizeof rx, sizeof in, sizeof in[0], 4 },
+		.layout = CELL_IPA_STATUS_5_5, .event_type = 0x22, .destination = 5, .alignment = 4,
+		.leased = leased, .publish = publish, .stop = stop
+	};
+	epoch = generation;
+	client = link;
+	uint8_t ip[20] = { 0x45,0,0,20 };
+	struct cell_ip_packet packet = { ip, 20 };
+	uint8_t map[32];
+	size_t n = cell_map_encode(link, epoch, &packet, 1, map, sizeof map);
+	assert(n == 24);
+	hw.rx.pool_iova = hw.tx.pool_iova;
+	assert(cell_ipa_bind(&ipa, link, &hw, link, consume) < 0 && !rx_wp);
+	hw.rx.pool_iova = 0x20000;
+	assert(!cell_ipa_bind(&ipa, link, &hw, link, consume));
+	assert(rx_wp == 0x2030 && rx[2] == 2 && rx[9] == 36 && rx[13] == 3 && rx[14] == 2);
+	assert(cell_ipa_submit(&ipa, 0, map, n) == CELL_IPA_OBSOLETE);
+	assert(cell_ipa_submit(&ipa, epoch, map, n - 1) == CELL_IPA_DROPPED && !tx_wp);
+	for (unsigned k = 0; k < 3; k++)
+		assert(cell_ipa_submit(&ipa, epoch, map, n) == CELL_IPA_OK && !memcmp(out[k], map, n));
+	assert(cell_ipa_submit(&ipa, epoch, map, n) == CELL_IPA_FULL);
+	assert(tx_wp == 0x1030 && tx[2] == 1 && tx[8] == n && tx[13] == 2 && tx[14] == 2);
+	uint8_t evt[16] = { [1] = 0x10,[11] = 2,[14] = 0x22,[15] = 3 };
+	assert(cell_ipa_complete(&ipa, epoch, evt) == CELL_IPA_OK);
+	assert(cell_ipa_submit(&ipa, epoch, map, n) == CELL_IPA_OK && tx_wp == 0x1000);
+	evt[1] = 0x20;
+	evt[15] = 4;
+	evt[8] = 112;
+	for (unsigned k = 0; k < 2; k++) {
+		uint8_t *s = in[0] + 56 * k;
+		s[0] = 1;
+		s[4] = n;
+		s[30] = 5;
+		memcpy(s + 32, map, n);
+	}
+	memcpy(in[1], in[0], 112);
+	in[1][56 + 30] = 9;
+	assert(cell_ipa_complete(&ipa, epoch, evt) == CELL_IPA_OK && received == 1 && rx_wp == 0x2000);
+	evt[0] = 16;
+	assert(cell_ipa_complete(&ipa, epoch, evt) == CELL_IPA_DROPPED && received == 1);
+	evt[0] = 32;
+	evt[11] = 4;
+	assert(cell_ipa_complete(&ipa, epoch, evt) == CELL_IPA_DROPPED && rx_wp == 0x2020);
+	assert(cell_ipa_complete(&ipa, epoch, evt) == CELL_IPA_ERROR);
+	assert(stopped == 1 && !ipa.running && cell_ipa_bind(&ipa, link, &hw, link, consume) < 0);
+}

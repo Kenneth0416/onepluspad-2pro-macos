@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 
+void exercise_ipa(struct cell_link *link, uint64_t generation);
 static struct cell_link link;
 static struct cell_wda wda;
 static struct cell_uplink u;
@@ -121,6 +122,7 @@ int main(void)
 	assert(!cell_uplink_connect(&u, 1));
 	start(2);
 	assert(attached == 1 && approvals == 3);
+	exercise_ipa(&link, u.generation);
 	status(PDN_UP, 1);
 	assert(cell_uplink_step(&u, 3) == CELL_LINK_SETTINGS && removed == 1);
 	status(PDN_UP, 0);

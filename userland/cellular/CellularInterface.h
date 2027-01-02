@@ -2,6 +2,7 @@
 #ifndef SM8750_CELLULAR_INTERFACE_H
 #define SM8750_CELLULAR_INTERFACE_H
 #include "CellularBSD.h"
+#include "CellularIpa.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -14,6 +15,7 @@ struct cell_interface_ops {
 	/* Nonblocking enqueue on the provider workloop. On success take ownership
 	 * and deliver to cell_interface_transfer, or free on cancellation. */
 	errno_t (*queue_output)(void *context, uint64_t generation, mbuf_t packets);
+	/* Optional when using the built-in GSI data path. */
 	errno_t (*submit)(void *context, uint64_t generation, const uint8_t *data, size_t length);
 	void (*cancel)(void *context, uint64_t generation);
 	/* Notify only. Called from DLIL, possibly inside detach. Do not free until
@@ -24,6 +26,7 @@ struct cell_interface_ops {
 struct cell_interface {
 	struct cell_interface_ops ops;
 	struct cell_bsd_port port;
+	struct cell_ipa ipa;
 	struct cell_link *link;
 	ifnet_t ifp;
 	uint64_t generation;
@@ -39,6 +42,10 @@ errno_t cell_interface_attach(struct cell_interface *nic, struct cell_link *link
 			      uint32_t unit, const struct cell_interface_ops *ops);
 errno_t cell_interface_activate(struct cell_interface *nic, struct cell_ip_packet *views, size_t slots,
 				uint8_t *storage, size_t bytes);
+errno_t cell_interface_activate_ipa(struct cell_interface *nic, struct cell_ip_packet *views, size_t slots,
+				    uint8_t *storage, size_t bytes, const struct cell_ipa_provider *hw);
+enum cell_ipa_result cell_interface_event(struct cell_interface *nic, uint64_t generation,
+					   const uint8_t event[CELL_GSI_ELEMENT]);
 errno_t cell_interface_transfer(struct cell_interface *nic, uint64_t generation, mbuf_t packets);
 errno_t cell_interface_detach(struct cell_interface *nic);
 
