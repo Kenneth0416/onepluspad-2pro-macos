@@ -26,6 +26,8 @@ static struct {
 	uint32_t phase;
 	uint64_t lease;
 	uint8_t reference, concat, watching, watch_requested, owns_data;
+	uint8_t media_id, media_direction, media_invalid;
+	enum cell_voice_path media;
 } phone;
 
 static void erase(void *data, size_t bytes)
@@ -94,7 +96,7 @@ static errno_t submit(kern_ctl_ref ref, uint32_t unit, void *info, int opt, void
 			struct cell_phone_request *r = &phone.request;
 			__builtin_memcpy(r, data, bytes);
 			if (r->version != CELL_PHONE_ABI || r->id <= phone.last || r->confirmed != 1 ||
-			    r->operation < CELL_PHONE_CONNECT || r->operation > CELL_PHONE_END ||
+			    r->operation < CELL_PHONE_CONNECT || r->operation > CELL_PHONE_AUDIO_OFF ||
 			    r->digits > sizeof r->number || r->units > CELL_PHONE_UNITS || r->delivery > 1) {
 				erase(r, sizeof *r);
 				rc = EINVAL;
@@ -180,11 +182,63 @@ static void calls(const struct cell_service *s)
 	(void)emit(CELL_PHONE_CALLS);
 }
 
+static int current_audio(const struct cell_service *s)
+{
+	return s->link && phone.watching && !phone.media_invalid &&
+	       cell_voice_path_for_call(&s->voice, &s->link->status, s->voice.revision,
+					phone.media_id) == phone.media &&
+	       s->voice.calls[0].direction == phone.media_direction;
+}
+
+static void close_audio(void)
+{
+	if (!phone.media)
+		return;
+	phone.policy.close_audio(phone.policy.owner, phone.generation, phone.media_id);
+	phone.media = CELL_MEDIA_NONE;
+	phone.media_id = phone.media_direction = phone.media_invalid = 0;
+	(void)emit(CELL_PHONE_AUDIO);
+}
+
+static errno_t open_audio(const struct cell_service *s, const struct cell_phone_request *r)
+{
+	if (!phone.policy.open_audio || !phone.policy.close_audio)
+		return ENOTSUP;
+	if (phone.media || !phone.watching || s->voice.waiting)
+		return EBUSY;
+	enum cell_voice_path path = cell_voice_path_for_call(&s->voice, &s->link->status,
+							    r->token, r->call_id);
+	if (!path)
+		return ESTALE;
+	int error = phone.policy.open_audio(phone.policy.owner, phone.generation, r->call_id, path);
+	if (error)
+		return error;
+	phone.media = path;
+	phone.media_id = r->call_id;
+	phone.media_direction = s->voice.calls[0].direction;
+	if (!live(&phone)) {
+		close_audio();
+		return ECANCELED;
+	}
+	phone.event.id = r->id;
+	phone.event.token = r->token;
+	phone.event.state = path;
+	if (!emit(CELL_PHONE_AUDIO)) {
+		close_audio();
+		return ENOBUFS;
+	}
+	return 0;
+}
+
 static void changed(void *context, const struct cell_completion *r)
 {
 	if (!live(context) || (r->source != CELL_WMS && r->source != CELL_VOICE))
 		return;
 	int voice = r->source == CELL_VOICE;
+	/* Latch even a transient end/hold before a later indication in this
+	 * same GLINK poll can reuse the ID. Teardown runs off the RX path. */
+	if (voice && phone.media && !current_audio(&phone.controller->runtime.service))
+		phone.media_invalid = 1;
 	if (r->event == CELL_NOTICE) {
 		if (voice && phone.watching)
 			calls(&phone.controller->runtime.service);
@@ -295,6 +349,11 @@ static errno_t dispatch(struct cell_runtime *runtime, uint64_t now, uint16_t *ti
 	case CELL_PHONE_CALL_LIST:
 		tx = cell_service_calls(s);
 		break;
+	case CELL_PHONE_AUDIO_ON:
+		return open_audio(s, r);
+	case CELL_PHONE_AUDIO_OFF:
+		close_audio();
+		return 0;
 	case CELL_PHONE_DIAL:
 		tx = cell_service_dial(s, r->number, r->digits, 1);
 		break;
@@ -333,6 +392,8 @@ void cell_telephony_sleep(struct cell_controller *c, int sleeping)
 	lck_mtx_unlock(phone.lock);
 	if (canceled)
 		(void)emit(CELL_PHONE_DISPATCH);
+	if (sleeping)
+		close_audio();
 }
 
 void cell_telephony_check(struct cell_controller *c, uint64_t now)
@@ -356,9 +417,12 @@ void cell_telephony_check(struct cell_controller *c, uint64_t now)
 
 void cell_telephony_poll(struct cell_controller *c, uint64_t now)
 {
-	if (!c || phone.controller != c || phone.generation != c->runtime.edge.generation ||
-	    phone.stopped || !live(&phone))
+	if (!c || phone.controller != c || phone.generation != c->runtime.edge.generation || phone.stopped)
 		return;
+	if (!live(&phone)) {
+		cell_telephony_check(c, now);
+		return;
+	}
 	lck_mtx_lock(phone.lock);
 	unsigned pending = phone.pending;
 	lck_mtx_unlock(phone.lock);
@@ -377,6 +441,8 @@ void cell_telephony_poll(struct cell_controller *c, uint64_t now)
 		if (!error)
 			schedule();
 	}
+	if (phone.media && !current_audio(&c->runtime.service))
+		close_audio();
 	const struct cell_uplink *u = &c->runtime.data;
 	if (phone.owns_data && (phone.phase != u->phase || phone.lease != u->generation)) {
 		phone.event.id = phone.data;
@@ -396,6 +462,7 @@ void cell_telephony_offline(struct cell_controller *c)
 {
 	if (!c || phone.controller != c || phone.stopped)
 		return;
+	close_audio();
 	lck_mtx_lock(phone.lock);
 	phone.closing = phone.stopped = 1;
 	unsigned notify = __atomic_exchange_n(&phone.live, 0, __ATOMIC_ACQ_REL);

@@ -44,6 +44,11 @@ struct cell_voice {
 	struct cell_voice_call calls[UINT8_MAX];
 };
 
+/* Route an existing ordinary voice call only. NAS NR coverage alone never
+ * identifies a VoNR media path, nor does IMS registration identify VoLTE. */
+enum cell_voice_path { CELL_MEDIA_NONE, CELL_MEDIA_CIRCUIT, CELL_MEDIA_VOLTE };
+enum cell_voice_path cell_voice_path_for_call(const struct cell_voice *v, const struct cell_status *s,
+					      uint64_t revision, uint8_t id);
 struct cell_voice_capability cell_voice_service(const struct cell_status *status);
 int cell_voice_watch(struct cell_voice *v, uint16_t tx, int enable, struct cell_voice_request *out);
 int cell_voice_refresh(struct cell_voice *v, uint16_t tx, struct cell_voice_request *out);

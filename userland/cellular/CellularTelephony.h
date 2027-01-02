@@ -14,11 +14,12 @@ enum { CELL_PHONE_ABI = 1, CELL_PHONE_UNITS = 640, CELL_PHONE_RECEIVE_UNITS = 15
 enum cell_phone_operation {
 	CELL_PHONE_CONNECT = 1, CELL_PHONE_DISCONNECT, CELL_PHONE_SMS_ON, CELL_PHONE_SMS_OFF,
 	CELL_PHONE_SEND, CELL_PHONE_READ, CELL_PHONE_CALLS_ON, CELL_PHONE_CALLS_OFF,
-	CELL_PHONE_CALL_LIST, CELL_PHONE_DIAL, CELL_PHONE_ANSWER, CELL_PHONE_END
+	CELL_PHONE_CALL_LIST, CELL_PHONE_DIAL, CELL_PHONE_ANSWER, CELL_PHONE_END,
+	CELL_PHONE_AUDIO_ON, CELL_PHONE_AUDIO_OFF
 };
 enum cell_phone_event_type {
 	CELL_PHONE_DISPATCH = 1, CELL_PHONE_COMPLETION, CELL_PHONE_LINK, CELL_PHONE_MESSAGE,
-	CELL_PHONE_STORED, CELL_PHONE_DELIVERY, CELL_PHONE_CALLS, CELL_PHONE_OFFLINE
+	CELL_PHONE_STORED, CELL_PHONE_DELIVERY, CELL_PHONE_CALLS, CELL_PHONE_AUDIO, CELL_PHONE_OFFLINE
 };
 
 /* Zero all unused fields. id must increase within this connection. token
@@ -64,6 +65,12 @@ struct cell_phone_policy {
 	int (*allow)(void *owner, const struct cell_phone_request *request);
 	uint64_t (*seconds)(void *owner); /* monotonic seconds */
 	uint64_t (*utc)(void *owner); /* Unix seconds for optional delivery reports */
+	/* Optional, only for a confirmed duplex handset graph. The platform
+	 * must enforce microphone authorization, return zero only after both
+	 * directions are ready and quiesce both before close_audio returns.
+	 * path is enum cell_voice_path. Never substitute a media player graph. */
+	int (*open_audio)(void *owner, uint64_t generation, uint8_t id, unsigned path);
+	void (*close_audio)(void *owner, uint64_t generation, uint8_t id);
 };
 /* Opt in after controller_start and before opening this generation. Keep
  * the controller and policy owner alive until unregister succeeds. */

@@ -48,8 +48,29 @@ struct cell_voice_capability cell_voice_service(const struct cell_status *s)
 		       s->source[CELL_NAS] == CELL_VALID && s->serving.registration == REG_REGISTERED;
 	c.circuit = c.registered && s->serving.circuit == PS_ATTACHED &&
 		    (s->serving.radios & (RAT_GSM | RAT_UMTS));
-	c.ims = c.registered && c.voice == IMS_AVAILABLE && c.registration == IMS_REGISTERED;
+	c.ims = c.registered && c.voice == IMS_AVAILABLE && c.registration == IMS_REGISTERED &&
+		(!s->ims.voice_access || !s->ims_registration.access ||
+		 s->ims.voice_access == s->ims_registration.access);
 	return c;
+}
+
+enum cell_voice_path cell_voice_path_for_call(const struct cell_voice *v, const struct cell_status *s,
+					      uint64_t revision, uint8_t id)
+{
+	if (!v || !s || !id || !revision || !v->valid || v->blocked || v->revision != revision ||
+	    v->count != 1 || v->calls[0].id != id || v->calls[0].state != CALL_ACTIVE)
+		return CELL_MEDIA_NONE;
+	const struct cell_voice_call *a = v->calls;
+	struct cell_voice_capability cap = cell_voice_service(s);
+	if (a->type == CALL_VOICE && cap.circuit &&
+	    ((a->mode == CALL_GSM && (s->serving.radios & RAT_GSM)) ||
+	     (a->mode == CALL_UMTS && (s->serving.radios & RAT_UMTS))))
+		return CELL_MEDIA_CIRCUIT;
+	if (a->type == CALL_VOICE_IP && a->mode == CALL_LTE && cap.ims &&
+	    s->ims.voice_access == ACCESS_WWAN && s->ims_registration.access == ACCESS_WWAN &&
+	    s->serving.packet == PS_ATTACHED && (s->serving.radios & RAT_LTE))
+		return CELL_MEDIA_VOLTE;
+	return CELL_MEDIA_NONE;
 }
 
 static void clear_calls(struct cell_voice *v)
