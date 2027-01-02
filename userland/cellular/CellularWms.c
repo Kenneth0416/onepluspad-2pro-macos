@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-#include "CellularWms.h"
+#include "CellularWmsInternal.h"
 
 /* Wire definitions only: libqmi 1cad4859, qmi-service-wms.json lines
  * 30-116, 135-243, 506-564, 757-798 and qmi-enums-wms.h. */
@@ -157,7 +157,8 @@ enum cell_wms_result cell_wms_expire(struct cell_wms *w, uint16_t tx)
 		return CELL_WMS_IGNORED;
 	w->last_transaction = tx;
 	w->waiting = 0;
-	end_send(w);
+	if (w->message == CELL_WMS_SEND)
+		end_send(w);
 	return CELL_WMS_EXPIRED;
 }
 
@@ -273,32 +274,46 @@ enum cell_wms_kind cell_wms_receive(struct cell_wms *w, uint16_t message,
 	return kind;
 }
 
-int cell_wms_ack(struct cell_wms *w, const struct cell_wms_event *event, int accepted,
-		 uint16_t tx, struct cell_wms_request *out)
+int wms_take(struct cell_wms *w, const struct cell_wms_event *event, struct cell_wms_receipt *out)
 {
 	if (!w || !event || !w->ack_pending || event->owner != w || event->receipt != w->receipt ||
 	    event->kind != CELL_WMS_DELIVER || !event->ack_required || event->transaction_id != w->ack_id)
 		return 0;
-	if (accepted != 1) {
-		invalidate_receipt(w);
-		return 0;
-	}
-	if (!available(w, tx, out) || w->parts)
+	if (out)
+		*out = (struct cell_wms_receipt){ w, w->ack_id, w->ack_has_ims, w->ack_ims };
+	invalidate_receipt(w);
+	return !!out;
+}
+
+int wms_ack_next(struct cell_wms *w, struct cell_wms_receipt *ack, uint16_t tx,
+		 struct cell_wms_request *out)
+{
+	if (!available(w, tx, out) || !ack || ack->owner != w)
 		return 0;
 	prepare(w, tx, CELL_WMS_ACK, out);
 	out->body[0] = 1;
 	out->body[1] = 6;
-	put16(out->body + 3, (uint16_t)w->ack_id);
-	put16(out->body + 5, (uint16_t)(w->ack_id >> 16));
+	put16(out->body + 3, (uint16_t)ack->id);
+	put16(out->body + 5, (uint16_t)(ack->id >> 16));
 	out->body[7] = WCDMA;
 	out->body[8] = 1;
 	out->length = 9;
-	if (w->ack_has_ims) {
+	if (ack->has_ims) {
 		out->body[9] = 0x12;
 		out->body[10] = 1;
-		out->body[12] = w->ack_ims;
+		out->body[12] = ack->ims;
 		out->length = 13;
 	}
-	invalidate_receipt(w);
+	clear(ack, sizeof *ack);
 	return 1;
+}
+
+int cell_wms_ack(struct cell_wms *w, const struct cell_wms_event *event, int accepted,
+		 uint16_t tx, struct cell_wms_request *out)
+{
+	struct cell_wms_receipt ack;
+	if (accepted != 1)
+		return wms_take(w, event, NULL);
+	return available(w, tx, out) && !w->parts && wms_take(w, event, &ack) &&
+	       wms_ack_next(w, &ack, tx, out);
 }
